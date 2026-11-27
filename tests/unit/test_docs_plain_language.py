@@ -63,6 +63,7 @@ WORD_BUDGETS: Dict[str, int] = {
     "describe-your-data.md": 550,
     "ion-mobility-and-msms.md": 400,
     "analyse-with-scanpy-and-squidpy.md": 450,
+    "open-in-r.md": 260,
 }
 
 _FENCE = re.compile(r"^\s*(```|~~~)")
