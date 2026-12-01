@@ -31,6 +31,15 @@ A store in micrometers also carries a second shared frame,
 Two stores cut from one slide overlap in ``"global"`` and sit side by side
 there. See [The acquisition system](#the-acquisition-system).
 
+A store can hold several datasets, one per converted input. The contract
+then holds per dataset: the elements of one dataset resolve to one frame at
+``"global"``, and the datasets are laid in ``"global"`` as their own files
+place them, as two stores of one slide are. Each dataset's
+``coordinate_systems`` block sits under
+``zarr.attrs["msi_datasets"][<dataset id>]``. Such a store is always in
+micrometers. See
+[Output Format](output-format.md#several-datasets-in-one-store).
+
 One thing the contract deliberately does **not** cover: ion mobility. A
 TIMS acquisition has a third measured dimension, but it is a coordinate on a
 *feature* -- like m/z, it says what was measured, not where. Thyra never
@@ -329,6 +338,14 @@ print(f"reference element:  {cs['reference_element']}")
 print(f"schema version:     {cs['convention_version']}")
 ```
 
+In a store with several datasets the block is read per dataset. Put this
+line before the lookup:
+
+```python
+if "msi_datasets" in attrs:
+    attrs = attrs["msi_datasets"]["neg"]   # the dataset id
+```
+
 ``pixel_size_um_x/y`` is not a conversion factor, and multiplying a
 ``"global"`` coordinate by it is wrong in both variants. Read ``unit``
 instead:
@@ -412,8 +429,9 @@ other modality's convention. The merged zarr's
 ``coordinate_systems.global`` attr is rewritten to declare the new
 unit and reference element.
 
-That is, **the coordinate-system contract is per-zarr, not
-per-element-or-modality**. A standalone Thyra zarr can have
+That is, **the coordinate-system contract belongs to the zarr (to each
+dataset of it, when it holds several), not to an element or a
+modality**. A standalone Thyra zarr can have
 ``unit="micrometer"`` while a merged Thyra+Xenium zarr produced
 from the same data will have ``unit="pixel"``. Both are correct
 for their respective zarrs.

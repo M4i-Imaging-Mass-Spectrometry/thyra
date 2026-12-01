@@ -7588,3 +7588,260 @@ detected. Anything about z.
 **Known limit.** No committed fixture is a line scan. The pair is tested on
 fixtures that state 50 by 50 um, where it has to win over the source, and
 on a synthetic volume.
+
+---
+
+## D93. A store can hold several datasets, each stored as its one-input store has it
+
+**Status:** Implemented (2026-12-01), issue #571, phase 1. No metadata
+schema change. Extends the coordinate contract of D48 from one dataset per
+store to one or more.
+
+**Decision.** One call converts several inputs of one experiment into one
+store:
+
+```
+thyra a.imzML b.imzML c.imzML out.zarr --dataset-id x --dataset-id y --dataset-id z
+convert_msi([a, b, c], out, dataset_id=["x", "y", "z"])
+```
+
+Each input is one **dataset**, named by its dataset id, and it is stored
+exactly as the store of that input alone has it: the same element names,
+the same tables, the same transformations. All datasets share the
+coordinate system `global`, each placed as its own source says. What a
+one-input store keeps flat in its root attributes sits, whole, under the
+root attribute `msi_datasets[<dataset id>]`, with the names of the
+dataset's elements beside it; the flat keys are absent. A store converted
+from one input does not change. The call is all or nothing. It adds no flag
+and no subcommand: `--dataset-id` may be given once for each input.
+
+**Why.** An acquisition is often written as several files that belong
+together: one per scan filter, or one per polarity. Each converted into a
+store of its own, and whoever wanted them together merged the stores by
+hand. A merged store has one set of root attributes, so it stated the pixel
+size, the grid and the bounds of the first dataset for all of them. Nothing
+marked that as wrong.
+
+**The word is "dataset".** A dataset is one converted input. The id that
+names its elements was called the dataset id already, and every placed
+element already carried a coordinate system of that name. Regions of one
+input stay rows of one table (`obs["region_number"]`), and the slices of
+one input stay tables of one dataset. The user pages said "one dataset per
+slice" in one place; it now says "one table per slice".
+
+**What such a store holds.** For two inputs with the ids `pos` and `neg`:
+
+| what | names |
+| --- | --- |
+| tables | `pos_z0`, `neg_z0`, and any sibling table of each |
+| TIC images | `pos_z0_tic`, `neg_z0_tic` |
+| pixel shapes | `pos_z0_pixels`, `neg_z0_pixels` |
+| coordinate systems | `global` and `acquisition` (all placed elements), `pos`, `neg` (one dataset each) |
+| root attributes | `spatialdata_attrs`, `msi_datasets` |
+
+No table holds rows of two datasets, so no `obs` column is added.
+`obs["region"]` already names the shapes element a row belongs to. One mass
+axis per dataset; a caller who wants one axis for all of them passes a
+`MassAxisPlan` (D43). One pixel shapes element per dataset, also when two
+rasters are equal: a shared element would tie two datasets together to save
+well under one percent of the store.
+
+**All datasets share `global`, and nothing is resampled.** Each dataset is
+placed by its own source, in micrometres, with its own pixel size. Two scan
+filters of one acquisition then lie over each other in every SpatialData
+viewer, which is what they are. Their rasters need not match: one file can
+have a column more than the other over the same field. Thyra does not put
+one onto the other's grid. The offset between interleaved scans inside a
+line is not in the files, and moving a spectrum onto another raster or
+another mass axis would invent data. A tool that wants pixel pairs joins on
+`obs["spatial_x"]` and `obs["spatial_y"]` and chooses its own rule. The
+other answer, each dataset only in a system of its own, would leave those
+two columns without a shared frame.
+
+`sdata.filter_by_coordinate_system("<dataset id>")` returns one dataset.
+`acquisition` keeps each source's own origin, as D48 defines it. The
+contract sentence changes from "every placed element of a store resolves to
+one frame at `global`" to the same sentence per dataset; the datasets of
+one store are laid in `global` as two stores of one slide were. A store
+whose datasets are not one field is the user's statement, as two
+overlapping stores were.
+
+**Root attributes: one block per dataset, and the flat keys absent.**
+
+| in a one-input store | in a store with several datasets |
+| --- | --- |
+| `pixel_size_x_um`, `pixel_size_y_um`, `pixel_size_units`, `pixel_size_detection_info` | under `msi_datasets[id]` |
+| `coordinate_system`, `coordinate_systems` | under `msi_datasets[id]` |
+| `msi_dataset_info`, `coordinate_bounds`, `conversion_options` | under `msi_datasets[id]` |
+| `format_specific_metadata`, `acquisition_parameters`, `instrument_information`, `optical_images` | under `msi_datasets[id]` |
+| `msi_converter_version`, `conversion_timestamp` | under `msi_datasets[id]` |
+| `spatialdata_attrs` | at the root |
+| none | `msi_datasets[id]["elements"]`: the dataset's element names, by element type |
+
+The flat keys are absent, not kept for the first dataset. A reader that
+does not know the layout then fails on a missing key, where it can be seen.
+Kept, it would go on applying the first dataset's pixel size and bounds to
+every table, which is the defect this entry is about. The reading rule is
+one line, `attrs["msi_datasets"][id] if "msi_datasets" in attrs else attrs`,
+and `thyra.list_datasets(store)` applies it: it returns `{dataset id:
+block}` for both layouts, and fills in `elements` for a one-input store
+from the store's own listing.
+
+`elements` is listed because a name prefix does not identify a dataset. The
+ids `brain` and `brain_neg` share one.
+
+A one-input store does not gain `msi_datasets`. One layout everywhere would
+be tidier and would change every store Thyra writes, with a second copy of
+every root key. That belongs to a format revision, not to this entry. A
+list of one input is one input and writes the one-input layout.
+
+**No schema version moves.** The metadata document is per table, and each
+table of each dataset carries its own, unchanged: polarity, pixel size,
+source file, mass-axis fingerprint. The schema never reserved a root
+attribute besides the coordinate system names. A label for the scan filter
+would be a new field of the document and a new version; it is not part of
+this entry.
+
+**Dataset ids are required, one for each input.** With several inputs
+there is no default. A numbered default (`msi_dataset_1`, ...) converts
+without thought and labels nothing. A file name is not a safe default: two
+names can reduce to one legal id, and a file name can identify a sample.
+Two ids that differ only in upper and lower case are refused as one id
+given twice: every element is a folder named after its id, and a store may
+be copied to a file system that does not tell such names apart.
+
+**How it is made.** Each input goes through the one-input conversion,
+unchanged, into a store of its own inside one work folder beside the
+output. The folder has the temporary name a one-input conversion uses,
+`<name>.incomplete-<8 hex>`. The inputs are converted one at a time, so the
+call needs the memory of its largest input. The element folders are then
+moved into one store inside the work folder: a rename each, no copy and no
+rewrite, which is why a dataset is byte for byte what its own store holds.
+The root block is written, the metadata is consolidated once, and the
+store is renamed onto the output name as the last step. Until that rename
+everything the call writes is inside the work folder.
+
+Every other argument applies to every input. An input that needs options
+of its own is a reason for the route below, not for lists of options.
+
+**All or nothing.** `convert_msi` returns `True` only when the store with
+every dataset is at the output name, and `raise_on_failure` keeps its
+meaning (D87). When an input fails, nothing is at the output name. The work
+folder, with the parts already converted and the partial one, is renamed to
+`<name>.failed` in one piece, and one line says so; while the call runs,
+the conversions inside it do not set their own partial stores aside. The
+reason is prefixed with the input: its position, its path and its dataset
+id. An interrupt is a failure, as for one input, also when it arrives just
+after one input's own store was finished. Past the final rename the call
+has succeeded.
+
+**What is refused in one line.** Before any source is opened: a number of
+ids that is not the number of inputs, an id given twice, an id that cannot
+name an element, the id `global` (among several datasets the system named
+after an id has to hold that dataset alone), a missing input, an output
+that exists, and, under
+`handle_3d`, two ids of which one is the other plus `_tic` or `_pixels` (a
+volume's table carries the bare id). When the dataset that causes it has
+been converted, and before the next input is read: an element name that an
+earlier dataset already uses, and a dataset whose `global` is in
+optical-image pixels. The first of these two depends on what the sources
+hold, their planes and their optical images, so the ids alone do not decide
+it; the names are compared without regard to case. A slice converted as `a`
+and a volume converted as `a_z0` both write a table `a_z0`.
+
+**A dataset in optical-image pixels is refused beside another one.** A
+FlexImaging alignment places a dataset in the pixels of its optical scan
+(D31). Two such datasets would each hold a copy of the scan and its own
+reference element, and one of them beside a micrometre dataset would put
+two units into one `global`. With `apply_optical_alignment=False` the
+inputs convert in micrometres and are accepted. That is a keyword of
+`convert_msi` only: the command line has no option for it, so such inputs
+cannot be put into one store from there, and the refusal says so. Storing
+one scan once for several datasets is left open.
+
+**The commands that read a store.** `thyra validate` reads per table and
+needed nothing, but `--merge` laid one document over every table; on a
+store with several datasets it now needs `--table`, which `validate` gains
+from `export-metaspace`. `thyra ion-image` skips a table whose mass axis
+does not hold the m/z, names it, and fails only when no table has it; each
+image takes the pixel size of its own dataset. Before, an m/z that one
+dataset holds was refused as outside the mass axis of the store. `thyra
+report` has a section per dataset with that dataset's pixel shape.
+
+**Routes not taken.**
+
+- *Add an input to a store that exists.* It is the route for a second
+  polarity measured a week later, and the one that can leave a wrong
+  store. SpatialData's `write_element` consolidates as it goes, so a run
+  killed part-way leaves a store that opens and shows part of the new
+  dataset, with nothing marking it. It also needs rules for stores of
+  older versions and for two writers. It waits for a request.
+- *Merge finished stores.* The inner step of this entry, exposed. Renaming
+  a dataset on the way is not a folder move: the id is in element names,
+  coordinate system names, `obs["region"]` and the root block.
+- *A recipe with `spatialdata.concatenate`.* It reads every table into
+  memory and drops the root attributes unless told to keep the first
+  store's, which is the defect again. It stays the way to open separate
+  stores together.
+- *One table for all datasets.* The rasters and the mass axes differ.
+
+**Each dataset equals its own store, measured.** Three committed imzML
+fixtures with different rasters (3 by 2, 4 by 4 and 2 by 2 pixels), pixel
+sizes (50, 4.40625 and 10 um) and mass ranges were converted in one call,
+and each alone under the same id, on Windows with Python 3.13. With
+`tests/tools/store_identity.py`, every array of every element was hashed,
+every group's and array's attributes compared, and every other file of
+every element. Leaving out the one key that records the time of the run,
+`conversion_timestamp`:
+
+| input | arrays | groups | other files | differences |
+| --- | --- | --- | --- | --- |
+| `pixel_size_unit_declared.imzML` | 68 | 30 | 1 | 0 |
+| `iontof_sparse.imzML` | 76 | 34 | 1 | 0 |
+| `solarix_fticr.imzML` | 79 | 34 | 1 | 0 |
+
+The same holds for a timsTOF `.d` fixture (191 arrays, 45 groups) and an
+imzML with a mobility array (214 arrays, 74 groups) converted in one call,
+sibling table included. `msi_datasets[id]`
+without `elements` equals the root attributes of the dataset's own store,
+again but for the timestamp. The test suite holds all of this.
+
+**A one-input store does not change, measured.** The one-input route of
+`convert_msi` is not edited: the new code runs only for a list of two or
+more inputs, and the command line hands one input on as it did. One thing
+differs for one input on the command line: `--dataset-id` given twice is
+refused, where the last one used to win in silence. Every
+committed fixture that converts was written by the code before this entry
+and by the code with it, and compared with the same harness:
+
+| conversion | inputs | arrays | groups | differences |
+| --- | --- | --- | --- | --- |
+| command-line defaults | 12 | 1257 | 511 | 0 |
+
+The twelve are the nine imzML fixtures and the timsTOF `.d` fixture that
+convert, and two runs that are not committed: a PHI nanoTOF `.raw` and a
+timsTOF TSF `.d`. The harness leaves out the keys that record a version or
+the time of the run. A list of one input was compared with the same input
+given as a path, in the test suite: no difference.
+
+**Not measured.** Linux and macOS (CI runs the tests there). Inputs larger
+than memory, which are expected to behave as they do alone. Waters, PHI,
+rapifleX, solariX and mzPeak sources in a call with several inputs: no
+committed fixture converts through them here. Regions of one slide
+acquired as separate runs.
+
+**Not done.** Adding to a store that exists. Merging stores. A scan filter
+field in the metadata document. One optical scan stored once for several
+datasets. Options per input.
+
+**Known limits.** A name clash that the ids alone do not decide is found
+when the second of the two datasets has been converted, not before the
+first is read. A line that one input's conversion logs can name a path
+inside the work folder, which the call then moves aside or removes. With
+inputs of several formats the command line does not name the options one
+of them ignores before it starts; `convert_msi` names them input by input. On Windows without long-path support, a part is written
+under a path about 25 characters longer than a one-input store's temporary
+path, so the long-path warning can appear for an output whose own store
+would not need it. The files do not say how the scans of two filters
+interleave, so nothing in the store orders rows across datasets:
+`obs["acquisition_order"]` counts from 0 in each.

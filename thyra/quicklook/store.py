@@ -21,6 +21,12 @@ from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple
 import numpy as np
 from numpy.typing import NDArray
 
+from ..datasets import (
+    dataset_of,
+    datasets_in_root_attrs,
+    element_names,
+    holds_several_datasets,
+)
 from ..metadata.schema.models import MSI_METADATA_UNS_KEY
 from ..metadata.schema.store_io import subgroup
 from ..utils.windows_paths import prepare_zarr_read_path
@@ -37,6 +43,20 @@ OTHER = "other"
 
 class QuicklookError(Exception):
     """A reason no picture can be made, written as one line for the user."""
+
+
+class MzNotOnAxis(QuicklookError):
+    """An m/z value that a table's mass axis cannot answer.
+
+    Attributes:
+        for_table: The same reason worded for one table among several, with
+            no mention of "this store".
+    """
+
+    def __init__(self, message: str, for_table: str) -> None:
+        """Keep the store-wide wording and the per-table wording."""
+        super().__init__(message)
+        self.for_table = for_table
 
 
 def table_kind(var_columns: Any) -> str:
@@ -280,6 +300,27 @@ class MsiTable:
         return dict(block) if isinstance(block, Mapping) else {}
 
 
+def _usable_pixel_size(source: Mapping[str, Any]) -> Optional[Tuple[float, float]]:
+    """``(x, y)`` from ``pixel_size_x_um`` and ``pixel_size_y_um``, or ``None``.
+
+    ``None`` when either is missing, is a bool or not a number, is not
+    finite, or is not above zero.
+    """
+    sides: List[float] = []
+    for key in ("pixel_size_x_um", "pixel_size_y_um"):
+        value: Any = source.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        try:
+            side = float(value)
+        except OverflowError:  # a whole number no float can hold
+            return None
+        if not math.isfinite(side) or side <= 0:
+            return None
+        sides.append(side)
+    return sides[0], sides[1]
+
+
 class Store:
     """A converted store, opened for reading.
 
@@ -291,6 +332,8 @@ class Store:
 
     def __init__(self, path: Path, root: "zarr.Group", tables: "zarr.Group") -> None:
         """Wrap an opened store; use :func:`open_store` to open one."""
+        # Learned once: a dataset's block is read for every table asked about.
+        self._datasets = datasets_in_root_attrs(dict(root.attrs), element_names(root))
         self.path = path
         self._root = root
         self._tables = tables
@@ -315,30 +358,68 @@ class Store:
         """The store's root attributes."""
         return dict(self._root.attrs)
 
-    def pixel_size(self) -> Optional[Tuple[float, float]]:
+    @property
+    def datasets(self) -> Dict[str, Dict[str, Any]]:
+        """The datasets the store's root attributes name, by dataset id.
+
+        Empty for a store whose root names none.
+        """
+        return self._datasets
+
+    def dataset_of(self, table: str) -> Optional[str]:
+        """The id of the dataset that lists ``table``, or ``None``."""
+        return dataset_of(self._datasets, table)
+
+    def pixel_size(self, table: Optional[str] = None) -> Optional[Tuple[float, float]]:
         """The width and height of one pixel, in micrometres.
 
-        Read from the root attributes ``pixel_size_x_um`` and
-        ``pixel_size_y_um``, which state one size for the whole store.
+        A store of one dataset states one size in its root attributes
+        ``pixel_size_x_um`` and ``pixel_size_y_um``, and ``table`` does not
+        matter. A store of several datasets states one size per dataset, in
+        that dataset's block.
+
+        Args:
+            table: The table to answer for. ``None`` asks for the whole
+                store: the size every dataset states, when they agree.
 
         Returns:
-            ``(x, y)``, or ``None`` when either attribute is missing or is
-            not a finite number above zero. A picture is then drawn with
-            square pixels, as it would be for a store that states none.
+            ``(x, y)``, or ``None`` when the size is missing, is not a
+            finite number above zero, the table belongs to no dataset, or
+            the datasets differ. A picture is then drawn with square
+            pixels, as it would be for a store that states none.
         """
-        sides: List[float] = []
-        for key in ("pixel_size_x_um", "pixel_size_y_um"):
-            value: Any = self._root.attrs.get(key)
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
+        if not holds_several_datasets(self._root.attrs):
+            return _usable_pixel_size(self._root.attrs)
+        if table is not None:
+            owner = self.dataset_of(table)
+            if owner is None:
                 return None
-            try:
-                side = float(value)
-            except OverflowError:  # a whole number no float can hold
-                return None
-            if not math.isfinite(side) or side <= 0:
-                return None
-            sides.append(side)
-        return sides[0], sides[1]
+            return _usable_pixel_size(self._datasets[owner])
+        sizes = {_usable_pixel_size(block) for block in self._datasets.values()}
+        if len(sizes) != 1:
+            return None
+        return next(iter(sizes))
+
+    def optical_records(self) -> Dict[str, Any]:
+        """What the store records of its optical images, by element name.
+
+        Merged over every dataset of a store of several; read from the root
+        of a store of one. A value that is not as Thyra writes it is left
+        out.
+        """
+        sources: List[Any] = (
+            list(self._datasets.values())
+            if holds_several_datasets(self._root.attrs)
+            else [self._root.attrs]
+        )
+        records: Dict[str, Any] = {}
+        for source in sources:
+            recorded = source.get("optical_images")
+            if isinstance(recorded, Mapping) and isinstance(
+                recorded.get("elements"), Mapping
+            ):
+                records.update(recorded["elements"])
+        return records
 
     def msi_tables(self) -> List[TableSummary]:
         """The tables of spectra: one per slice, or one for a volume.

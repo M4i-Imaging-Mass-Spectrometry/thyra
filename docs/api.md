@@ -93,6 +93,25 @@ regions are the ones the run's method file declares, numbered from 1; a run
 that declares none accepts only `region=1`. Every other format refuses
 `region`, and the call returns `False`.
 
+### Several inputs, one store
+
+A list of inputs converts into one store that holds one dataset per input.
+Give one dataset id for each, in the same order:
+
+```python
+success = convert_msi(
+    ["pos.imzML", "neg.imzML"],
+    "brain.zarr",
+    dataset_id=["pos", "neg"],
+)
+```
+
+Every other argument applies to every input. The call is all or nothing: it
+returns `True` only when the store holds every dataset. If one input fails,
+no store is written and the reason names the input. See
+[Output format](output-format.md#several-datasets-in-one-store) for what the
+store holds.
+
 ### Large datasets
 
 Nothing to switch on: every conversion makes two passes over the source and
@@ -252,6 +271,27 @@ for region in thyra.list_regions("data/slide.d"):
 ```
 
 ::: thyra.regions.list_regions
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+---
+
+## Listing Datasets
+
+`list_datasets` says which datasets a converted store holds, and what the
+store records about each: its pixel size, its coordinate systems and the
+names of its elements. It reads a store of one dataset and a store of
+several the same way, so a tool does not have to know both layouts.
+
+```python
+import thyra
+
+for dataset_id, block in thyra.list_datasets("brain.zarr").items():
+    print(dataset_id, block["pixel_size_x_um"], block["elements"]["tables"])
+```
+
+::: thyra.datasets.list_datasets
     options:
       show_root_heading: true
       heading_level: 3

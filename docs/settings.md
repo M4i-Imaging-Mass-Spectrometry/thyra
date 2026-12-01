@@ -136,7 +136,7 @@ warns you once.
 
 ## Keep 3D data together
 
-A dataset with several slices becomes one result part per slice, named
+A dataset with several slices becomes one table per slice, named
 `_z0`, `_z1` and so on. To keep the slices together as one 3D volume, add
 `--handle-3d`. Give the distance between slices, in micrometres, with
 `--z-spacing`:

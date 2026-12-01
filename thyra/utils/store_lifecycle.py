@@ -14,13 +14,22 @@ A failure Python does see still moves the partial store to
 #293). A killed run now leaves only the ``.incomplete-<id>`` folder and its
 ``.thyra_*`` scratch beside the output, for the user to delete, and the
 same command can be run again at once.
+
+A call that converts several inputs into one store (issue #571) runs each
+conversion inside one work folder under that same temporary name, and
+sets the whole folder aside itself. While it does,
+:func:`partial_stores_left_in_place` keeps each conversion from moving
+its own partial store first, so a failed call leaves one ``.failed``
+folder and one line that names it.
 """
 
 import logging
 import re
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 from uuid import uuid4
 
 logger = logging.getLogger(__name__)
@@ -63,15 +72,39 @@ def retry_on_os_error(action: Callable[[], object]) -> None:
             time.sleep(_RENAME_PAUSE_S)
 
 
+#: True while a caller sets a whole work folder aside itself.
+_LEFT_IN_PLACE: ContextVar[bool] = ContextVar(
+    "thyra_partial_stores_left_in_place", default=False
+)
+
+
+@contextmanager
+def partial_stores_left_in_place() -> Iterator[None]:
+    """Make :func:`quarantine_partial_store` a no-op inside this block.
+
+    For a caller that runs conversions inside a work folder of its own and
+    moves that folder aside as one piece when any of them fails. Without
+    this each conversion would first move its partial store to a
+    ``.failed`` name inside the folder, and log a path that the caller's
+    own move then makes wrong.
+    """
+    token = _LEFT_IN_PLACE.set(True)
+    try:
+        yield
+    finally:
+        _LEFT_IN_PLACE.reset(token)
+
+
 def quarantine_partial_store(partial: Path, output: Path) -> None:
     """Move a partially written store to a sibling ``<output>.failed`` path.
 
     ``partial`` is where the store was written: the temporary name of a
     conversion, or ``output`` itself for a caller that wrote there. The
     output name stays free for a retry while the partial store remains
-    available for diagnosis. A no-op when nothing is at ``partial``.
+    available for diagnosis. A no-op when nothing is at ``partial``, and
+    inside :func:`partial_stores_left_in_place`.
     """
-    if not partial.exists():
+    if _LEFT_IN_PLACE.get() or not partial.exists():
         return
 
     quarantine = output.with_name(f"{output.name}.failed")

@@ -5,7 +5,7 @@
     task at a time. This page lists every option.
 
 ```
-thyra [OPTIONS] INPUT OUTPUT
+thyra [OPTIONS] INPUT... OUTPUT
 ```
 
 **INPUT** -- Path to input MSI file or directory (`.imzML`, `.d`, `.raw`, a
@@ -13,6 +13,10 @@ Rapiflex acquisition folder, or `.mzpeak`). A folder that holds one `.d` run
 is read as that run. A folder that holds several is asked about: type the
 run's number, or pipe it in. With no answer to read, the run ends with one
 line naming the runs, and exit `1`.
+
+Several inputs of one experiment go into one store, one dataset each.
+Name them all before OUTPUT and give `--dataset-id` once for each. See
+[Several inputs, one store](#several-inputs-one-store).
 
 **OUTPUT** -- Path for output `.zarr` directory
 
@@ -545,7 +549,7 @@ thyra synapt_run.raw output.zarr --waters-lock-mass 526.5545
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--dataset-id TEXT` | `msi_dataset` | Dataset identifier used in element keys. Letters, digits, underscores, dots and hyphens only. Not a leading `.` or `__`, not a Windows device name such as `nul`, and at most 216 plain characters: it names every element in the store and every folder that holds one. Checked before any pass over the source |
+| `--dataset-id TEXT` | `msi_dataset` | Dataset identifier used in element keys. Letters, digits, underscores, dots and hyphens only. Not a leading `.` or `__`, not a Windows device name such as `nul`, and at most 216 plain characters: it names every element in the store and every folder that holds one. Checked before any pass over the source. With several inputs, give it once for each input, in the same order; there is no default then |
 | `--sample-id TEXT` | none | Names the sample in the store's metadata (`msi_metadata.sample.sample_id`). Never read from the file, and not part of any element name. Stored as typed, so never a patient's name. Checked before any pass over the source |
 | `--handle-3d` | off | Process as 3D volume instead of 2D slices |
 | `--z-spacing FLOAT` | in-plane pixel size (x) | Distance between consecutive slices, in um. Only used with `--handle-3d` |
@@ -563,6 +567,28 @@ thyra volume.imzML output.zarr --handle-3d
 # 20 um sections acquired on a 50 um raster
 thyra volume.imzML output.zarr --handle-3d --pixel-size 50 --z-spacing 20
 ```
+
+### Several inputs, one store
+
+```bash
+# Two polarities of one acquisition, written as two files
+thyra pos.imzML neg.imzML brain.zarr --dataset-id pos --dataset-id neg
+# -> tables pos_z0 and neg_z0, each with its own TIC image and pixels
+```
+
+- Each input becomes one dataset of the store, stored as a store of its
+  own would hold it. Nothing is resampled onto another input's raster or
+  mass axis. See
+  [Output format](output-format.md#several-datasets-in-one-store).
+- Every other option applies to every input.
+- The run is all or nothing. If one input fails, no store is written,
+  the run exits `1` and the message names the input. What the run wrote
+  until then is moved to one `<output>.zarr.failed` folder.
+- Refused in one line: a number of `--dataset-id` options that is not the
+  number of inputs, an id given twice, the id `global`, two ids that
+  would give two elements one name, and an input that is aligned to a
+  FlexImaging optical image. Such inputs go into one store from Python
+  only, with `apply_optical_alignment=False`.
 
 ### Set `--z-spacing` whenever you know it
 
@@ -669,7 +695,11 @@ recorded `provenance.mass_axis`.
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--merge PATH` | none | JSON file overlaid onto the metadata before validation |
+| `--table TEXT` | every table | Validate only this table |
 | `--json` | off | Machine-readable report on stdout instead of text |
+
+A store with several datasets is validated table by table. `--merge` there
+needs `--table`, so that one document is not laid over every dataset.
 
 Exit status follows the conversion command's convention: `0` when every
 document conforms (warnings allowed), `1` otherwise, `2` for usage
@@ -760,17 +790,20 @@ covers.
   `pixel_size_x_um` and `pixel_size_y_um` say, so the image has the
   proportions of the measured area. When the two differ, the image states
   both. A ratio above 1 to 20 is drawn as 1 to 20, and the image says so. A
-  store that states no usable size is drawn with square pixels.
+  store that states no usable size is drawn with square pixels. In a store
+  with several datasets, each image takes the size of its own dataset.
 - **Which table.** The image is read from the table of spectra, which is
   recognised by its `var` columns and not by its name. The ion mobility and
-  MS/MS tables are never drawn. A store with one table of spectra per slice
-  gives one image per table, and each file name then ends in `_<table>`. A
+  MS/MS tables are never drawn. A store with several tables of spectra, one
+  per slice or one per dataset, gives one image per table, and each file
+  name then ends in `_<table>`. A table whose mass axis does not hold MZ is
+  skipped, and the command names it. A
   store converted with `--handle-3d` gives one image with its slices side by
   side, in order, left to right and then top to bottom, with a grey line
   between them.
 - **Refusals** (exit `1`). The path is not a Thyra store; MZ is outside the
-  mass axis; or no bin lies in the window, in which case the message names
-  the nearest bin and the `--ppm` that reaches it. A window that holds bins
+  mass axis of every table; or no bin lies in the window, in which case the
+  message names the nearest bin and the `--ppm` that reaches it. A window that holds bins
   but no signal is still written, and the command says the image is blank.
 
 ```bash
@@ -811,6 +844,9 @@ The TIC image and the ion images follow the pixel shape as `ion-image` does;
 the line under the store's name states both sizes when they differ.
 
 A store with one table of spectra per slice repeats items 1 to 4 for each.
+A store with several datasets has one section per dataset, in the order
+they were converted, each with its own pixel shape, and the last table
+says which dataset a table belongs to.
 A table whose matrix is not stored column by column, which only old Thyra
 versions wrote, gets items 1 to 3 and a line saying why it has no ion images.
 

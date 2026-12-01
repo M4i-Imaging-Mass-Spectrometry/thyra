@@ -24,7 +24,7 @@ from ..utils.output_files import make_parent_folder, output_file_problem
 from ..utils.windows_paths import prepare_zarr_read_path
 
 if TYPE_CHECKING:
-    from .store import Store
+    from .store import MzNotOnAxis, Store
 
 #: Kept in step with ``thyra.quicklook.ion_image.DEFAULT_PPM``; repeated
 #: here so that building the command imports nothing.
@@ -96,6 +96,20 @@ def _blank_image_note(peak: Optional[float]) -> str:
     return note
 
 
+def _nothing_has_it(mz: float, refusals: "Dict[str, MzNotOnAxis]") -> str:
+    """The one line to fail with when no table's mass axis holds the m/z.
+
+    A store with one table, or tables that all gave one reason (slices of
+    one dataset share an axis), gets that reason once, worded for the
+    store. Tables that differ are each named with their own.
+    """
+    first = next(iter(refusals.values()))
+    if len(refusals) == 1 or len({r.for_table for r in refusals.values()}) == 1:
+        return str(first)
+    reasons = " ".join(f"{name}: {r.for_table}" for name, r in refusals.items())
+    return f"No table has an image for m/z {mz:.4f}. {reasons}"
+
+
 @click.command("ion-image")
 @click.argument("store", type=click.Path(exists=False, path_type=Path))
 @click.argument("mz", type=click.FLOAT)
@@ -123,12 +137,15 @@ def ion_image_command(
     up, per pixel, every m/z bin within --ppm of MZ. A position that was
     never measured is drawn grey.
 
-    A store with several tables of spectra, one per slice, gives one image
-    per table; each file name then ends in its table's name.
+    A store can hold several tables of spectra, one per slice or one per
+    dataset. It then gives one image per table, each drawn with its own
+    pixel size, and each file name ends in its table's name. A table whose
+    mass axis lacks MZ is skipped and named; the command fails only when no
+    table has it.
     """
-    from .ion_image import make_ion_image, tallest_peak_near
+    from .ion_image import make_ion_image, select_bins, tallest_peak_near
     from .render import format_intensity, ion_image_figure, png_bytes, scale_top
-    from .store import QuicklookError, store_name
+    from .store import MzNotOnAxis, QuicklookError, store_name
 
     _positive(mz, "MZ")
     _positive(ppm, "'--ppm'")
@@ -140,7 +157,6 @@ def ion_image_command(
     opened = _open(store, read_path)
     try:
         tables = opened.msi_tables()
-        pixel_size = opened.pixel_size()
         targets = {summary.name: output_path for summary in tables}
         if len(tables) > 1:
             for name in targets:
@@ -148,10 +164,26 @@ def ion_image_command(
                     f"{output_path.stem}_{name}{output_path.suffix}"
                 )
                 _check_output(targets[name], store)
-        for name, target in targets.items():
+        found = {}
+        refusals: Dict[str, MzNotOnAxis] = {}
+        for name in targets:
             table = opened.open_table(name)
+            try:
+                select_bins(table.mz, mz, ppm)
+            except MzNotOnAxis as exc:
+                refusals[name] = exc
+            else:
+                found[name] = table
+        if not found:
+            raise click.ClickException(_nothing_has_it(mz, refusals))
+        for name, reason in refusals.items():
+            click.echo(f"{name}: no image. {reason.for_table}")
+        for name, table in found.items():
+            target = targets[name]
             ion = make_ion_image(table, mz, ppm)
-            figure = ion_image_figure(ion, f"{opened.name}, {name}", pixel_size)
+            figure = ion_image_figure(
+                ion, f"{opened.name}, {name}", opened.pixel_size(name)
+            )
             _write(target, png_bytes(figure))
             window = ion.window
             click.echo(

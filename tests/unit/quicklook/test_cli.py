@@ -13,7 +13,12 @@ import zarr
 from click.testing import CliRunner
 from PIL import Image
 
-from tests.fixtures.hand_built_store import MZ, make_table, write_store
+from tests.fixtures.hand_built_store import (
+    MZ,
+    make_table,
+    write_store,
+    write_two_dataset_store,
+)
 from thyra.convert import convert_msi
 from thyra.quicklook.cli import ion_image_command, report_command
 
@@ -121,6 +126,69 @@ class TestIonImage:
         assert result.exit_code == 0, result.output
         assert [p.name for p in tmp_path.glob("*.png")] == ["s_mz505.0000.png"]
         assert result.output.startswith("b_msms: ")
+
+
+class TestIonImageOnSeveralDatasets:
+    """Two datasets, two mass ranges that share nothing, two pixel shapes."""
+
+    @pytest.fixture
+    def two(self, tmp_path) -> Path:
+        return write_two_dataset_store(tmp_path / "two.zarr")
+
+    def test_an_mz_only_one_dataset_has_is_drawn_and_the_other_skipped(
+        self, runner, two, tmp_path
+    ):
+        result = runner.invoke(ion_image_command, [str(two), "600"])
+
+        assert result.exit_code == 0, result.output
+        assert sorted(p.name for p in tmp_path.glob("*.png")) == [
+            "two_mz600.0000_neg_z0.png"
+        ]
+        assert (
+            "pos_z0: no image. m/z 600.0000 is outside its mass axis, which "
+            "runs from 100.0000 to 500.0000." in result.output
+        )
+        assert "of this store" not in result.output
+        assert "neg_z0: m/z 600.0000" in result.output
+
+    def test_each_image_has_the_pixel_shape_of_its_dataset(self, runner, two, tmp_path):
+        runner.invoke(
+            ion_image_command, [str(two), "600", "-o", str(tmp_path / "n.png")]
+        )
+        runner.invoke(
+            ion_image_command, [str(two), "500", "-o", str(tmp_path / "p.png")]
+        )
+
+        neg = Image.open(tmp_path / "n_neg_z0.png")
+        pos = Image.open(tmp_path / "p_pos_z0.png")
+        assert neg.height / neg.width > 1.5 * (pos.height / pos.width)
+
+    def test_an_mz_no_dataset_has_names_every_table_and_writes_nothing(
+        self, runner, two, tmp_path
+    ):
+        result = runner.invoke(ion_image_command, [str(two), "550"])
+
+        _assert_refused(result, 1, "pos_z0: m/z 550.0000 is outside its mass axis")
+        assert "neg_z0: m/z 550.0000 is outside its mass axis" in result.output
+        assert "from 600.0000 to 900.0000" in result.output
+        assert not list(tmp_path.glob("*.png"))
+
+    def test_slices_of_one_dataset_that_all_lack_it_give_the_usual_message(
+        self, runner, tmp_path
+    ):
+        path = write_store(
+            tmp_path / "stack.zarr", {"ds_z0": make_table(), "ds_z1": make_table()}
+        )
+
+        result = runner.invoke(ion_image_command, [str(path), "5000"])
+
+        _assert_refused(
+            result,
+            1,
+            "m/z 5000.0000 is outside the mass axis of this store, which runs "
+            "from 500.0000 to 509.0000.",
+        )
+        assert not list(tmp_path.glob("*.png"))
 
 
 class TestIonImageRefusals:

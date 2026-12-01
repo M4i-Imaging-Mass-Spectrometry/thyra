@@ -93,6 +93,34 @@ mobility. Without it, the MS/MS table is sorted by `(precursor_mz, mz)`.
 A reader may add other `var` columns to the MSI table, such as a native
 flight-time axis, so do not assume `mz` is the only one.
 
+### Which tables are one dataset
+
+A store holds one dataset per converted input: one for most stores, several
+when one call converted several inputs. Each dataset has its own tables, its
+own mass axis, its own raster and its own pixel size. Do not group tables by
+a name prefix: the ids `brain` and `brain_neg` share one. Ask the store:
+
+```python
+import thyra
+
+for dataset_id, block in thyra.list_datasets("sample.zarr").items():
+    print(dataset_id, block["elements"]["tables"], block["pixel_size_x_um"])
+```
+
+Without Thyra, read the root attributes. A store of several datasets keeps
+one block per dataset under `msi_datasets`, each with an `elements` list. A
+store of one dataset keeps the same keys flat at the root, and every element
+is that dataset's:
+
+```python
+attrs = dict(zarr.open_group("sample.zarr", mode="r").attrs)
+several = "msi_datasets" in attrs
+block = attrs["msi_datasets"]["neg"] if several else attrs
+```
+
+Never apply one dataset's pixel size or mass axis to another dataset's
+table. See [Output format](output-format.md#several-datasets-in-one-store).
+
 ### How the tables connect
 
 - A sibling table has the same rows as its MSI table, in the same order,

@@ -488,3 +488,88 @@ class TestAPathPastTheWindowsLimit:
         result = runner.invoke(validate_command, [str(deep_document)])
         assert result.exit_code == 0, result.output
         assert "OK" in result.output
+
+
+class TestValidateOnSeveralDatasets:
+    """A store converted from two inputs: --merge must say which table."""
+
+    @pytest.fixture
+    def two(self, tmp_path):
+        from tests.fixtures.hand_built_store import write_two_dataset_store
+
+        return write_two_dataset_store(tmp_path / "two.zarr")
+
+    @pytest.fixture
+    def overlay(self, tmp_path):
+        path = tmp_path / "overlay.json"
+        path.write_text(json.dumps({"sample": {"sample_name": "x"}}), encoding="utf-8")
+        return path
+
+    def test_every_table_is_validated_without_merge(self, runner, two):
+        result = runner.invoke(validate_command, [str(two)])
+
+        assert result.exit_code == 0, result.output
+        assert "neg_z0: OK" in result.output and "pos_z0: OK" in result.output
+
+    def test_merge_without_table_is_refused_in_one_line(self, runner, two, overlay):
+        result = runner.invoke(validate_command, [str(two), "--merge", str(overlay)])
+
+        assert result.exit_code == 1
+        lines = [line for line in result.output.splitlines() if line.strip()]
+        assert len(lines) == 1
+        assert "several datasets" in lines[0] and "--table" in lines[0]
+        assert "neg_z0, pos_z0" in lines[0]
+        assert "OK" not in result.output
+
+    def test_merge_with_a_table_validates_that_table_only(self, runner, two, overlay):
+        result = runner.invoke(
+            validate_command,
+            [str(two), "--merge", str(overlay), "--table", "pos_z0"],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "pos_z0: OK" in result.output
+        assert "neg_z0" not in result.output
+
+    def test_table_alone_validates_that_table_only(self, runner, two):
+        result = runner.invoke(validate_command, [str(two), "--table", "neg_z0"])
+
+        assert result.exit_code == 0, result.output
+        assert "neg_z0: OK" in result.output and "pos_z0" not in result.output
+
+    def test_an_unknown_table_lists_the_available_ones(self, runner, two):
+        result = runner.invoke(validate_command, [str(two), "--table", "nope"])
+
+        assert result.exit_code == 1
+        assert "Table 'nope' not found; available: neg_z0, pos_z0" in result.output
+
+    def test_table_with_a_json_document_is_refused(self, runner, tmp_path):
+        result = runner.invoke(
+            validate_command, [str(_write_doc(tmp_path)), "--table", "x"]
+        )
+
+        assert result.exit_code == 2
+        assert (
+            "'--table'" in result.output and "not to a metadata JSON" in result.output
+        )
+
+    def test_merge_on_a_one_dataset_store_still_needs_no_table(
+        self, runner, tmp_path, overlay
+    ):
+        from tests.fixtures.hand_built_store import make_table, write_store
+        from thyra.metadata.schema import build_msi_metadata
+
+        uns = {
+            "msi_metadata": build_msi_metadata(
+                None, pixel_size_um=(20.0, 20.0), source_format="imzml"
+            ).to_uns_dict()
+        }
+        path = write_store(
+            tmp_path / "one.zarr",
+            {"t": make_table(uns=uns)},
+            attrs={"msi_dataset_info": {"dataset_id": "d"}},
+        )
+
+        result = runner.invoke(validate_command, [str(path), "--merge", str(overlay)])
+
+        assert result.exit_code == 0, result.output

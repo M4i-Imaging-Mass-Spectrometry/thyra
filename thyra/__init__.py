@@ -51,6 +51,7 @@ from typing import TYPE_CHECKING, Any, List
 if TYPE_CHECKING:  # pragma: no cover - for type checkers, not at runtime
     from .convert import convert_msi
     from .converters.spatialdata.converter import SpatialDataConverter
+    from .datasets import list_datasets
     from .errors import ConversionFailed, ConversionRefused
     from .mass_axis_plan import plan_mass_axis
     from .metadata.document import read_metadata_document
@@ -81,6 +82,7 @@ _LAZY_ATTRS = {
     "MsiPreview": ".preview",
     "SpatialDataConverter": ".converters.spatialdata.converter",
     "convert_msi": ".convert",
+    "list_datasets": ".datasets",
     "list_regions": ".regions",
     "plan_mass_axis": ".mass_axis_plan",
     "preview_msi": ".preview",
@@ -97,6 +99,7 @@ __all__ = [
     "__version__",
     "convert_msi",
     "preview_msi",
+    "list_datasets",
     "list_regions",
     "plan_mass_axis",
     "read_metadata_document",

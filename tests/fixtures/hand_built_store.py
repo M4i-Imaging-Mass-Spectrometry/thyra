@@ -89,3 +89,60 @@ def write_store(
         for path_, level in zip(paths, levels):
             element.create_array(path_, data=np.asarray(level))
     return path
+
+
+#: The two datasets of :func:`write_two_dataset_store`: a pixel size in
+#: micrometres and a mass range each, and no m/z in common.
+TWO_DATASETS = {
+    "pos": {"pixel": (50.0, 50.0), "mz": np.linspace(100.0, 500.0, 10)},
+    "neg": {"pixel": (70.0, 150.0), "mz": np.linspace(600.0, 900.0, 10)},
+}
+
+
+def write_two_dataset_store(
+    path: Path,
+    datasets: Optional[Dict[str, Dict[str, Any]]] = None,
+    with_metadata: bool = True,
+) -> Path:
+    """Write a store converted from two inputs in one call.
+
+    Each dataset ``<id>`` holds a table ``<id>_z0`` and its TIC image
+    ``<id>_z0_tic``. The root names the datasets under ``msi_datasets``, in
+    the order of ``datasets``, and keeps nothing flat.
+
+    Args:
+        path: Where to write the store.
+        datasets: ``{id: {"pixel": (x, y), "mz": axis}}``; defaults to
+            :data:`TWO_DATASETS`.
+        with_metadata: Whether each table carries a valid ``msi_metadata``
+            block.
+    """
+    from thyra.metadata.schema import build_msi_metadata
+
+    chosen = datasets or TWO_DATASETS
+    tables: Dict[str, ad.AnnData] = {}
+    images: Dict[str, Sequence[np.ndarray]] = {}
+    blocks: Dict[str, Any] = {}
+    for dataset_id, spec in chosen.items():
+        pixel_x, pixel_y = spec["pixel"]
+        uns = None
+        if with_metadata:
+            uns = {
+                "msi_metadata": build_msi_metadata(
+                    None, pixel_size_um=(pixel_x, pixel_y), source_format="imzml"
+                ).to_uns_dict()
+            }
+        name = f"{dataset_id}_z0"
+        tables[name] = make_table(mz=spec["mz"], uns=uns)
+        images[f"{name}_tic"] = [np.ones((1, 8, 13))]
+        blocks[dataset_id] = {
+            "pixel_size_x_um": pixel_x,
+            "pixel_size_y_um": pixel_y,
+            "elements": {"images": [f"{name}_tic"], "shapes": [], "tables": [name]},
+        }
+    return write_store(
+        path,
+        tables,
+        images=images,
+        attrs={"spatialdata_attrs": {"version": "0.2"}, "msi_datasets": blocks},
+    )
