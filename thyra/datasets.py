@@ -150,7 +150,10 @@ def list_datasets(store: Union[str, Path]) -> Dict[str, Dict[str, Any]]:
 
     Raises:
         ValueError: If the path holds no Zarr group, or a group whose root
-            attributes name no dataset.
+            attributes name no dataset. Some stores written by early
+            Thyra versions record no dataset id (neither
+            ``msi_dataset_info`` nor ``conversion_options``) and are
+            refused this way: no id is guessed from element names.
     """
     import zarr
 

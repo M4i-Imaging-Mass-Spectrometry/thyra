@@ -206,6 +206,16 @@ class TestTheRootAttributes:
         attrs = spatialdata.read_zarr(several).attrs
         assert list(attrs["msi_datasets"]) == IDS
 
+    def test_the_order_is_the_inputs_and_not_the_alphabet(self, tmp_path):
+        out = tmp_path / "scans.zarr"
+        ids = ["zeta", "alpha", "mid"]
+        assert ids != sorted(ids)
+
+        assert convert_msi(INPUTS, out, dataset_id=ids, resampling_config={})
+
+        assert list(spatialdata.read_zarr(out).attrs["msi_datasets"]) == ids
+        assert list(thyra.list_datasets(out)) == ids
+
     @pytest.mark.parametrize("dataset_id", IDS)
     def test_a_block_is_the_one_input_root(self, several, singles, dataset_id):
         block = dict(spatialdata.read_zarr(several).attrs["msi_datasets"][dataset_id])
@@ -304,7 +314,7 @@ def _broken_copy(folder: Path) -> Path:
 
 
 class TestAFailingInput:
-    @pytest.mark.parametrize("position", [1, 2])
+    @pytest.mark.parametrize("position", [0, 1, 2])
     def test_nothing_is_at_the_output_name(self, tmp_path, position):
         inputs = list(INPUTS)
         inputs[position] = _broken_copy(tmp_path)
@@ -313,7 +323,27 @@ class TestAFailingInput:
         assert convert_msi(inputs, out, dataset_id=IDS, resampling_config={}) is False
 
         assert not out.exists()
-        assert _beside(out) == ["scans.zarr.failed"]
+        # The first input is refused before anything is written: there is
+        # then nothing to set aside, as when that input is converted alone.
+        assert _beside(out) == ([] if position == 0 else ["scans.zarr.failed"])
+
+    def test_a_refused_first_input_leaves_no_folder_however_often(self, tmp_path):
+        out = tmp_path / "scans.zarr"
+        inputs = [_broken_copy(tmp_path), INPUTS[0]]
+
+        for _ in range(3):
+            assert not convert_msi(inputs, out, dataset_id=IDS[:2])
+
+        assert _beside(out) == []
+
+    def test_no_line_claims_an_output_was_moved_then(self, tmp_path, thyra_logs):
+        out = tmp_path / "scans.zarr"
+        inputs = [_broken_copy(tmp_path), INPUTS[0]]
+
+        with thyra_logs("thyra", logging.ERROR) as records:
+            convert_msi(inputs, out, dataset_id=IDS[:2])
+
+        assert not any("was moved to" in message for message in records.messages)
 
     def test_what_was_written_is_set_aside_in_one_folder(self, tmp_path):
         out = tmp_path / "scans.zarr"
@@ -326,7 +356,7 @@ class TestAFailingInput:
         assert sorted(spatialdata.read_zarr(aside / "part1").tables) == ["scan_b_z0"]
         assert not (aside / "store").exists()
 
-    @pytest.mark.parametrize("position", [1, 2])
+    @pytest.mark.parametrize("position", [0, 1, 2])
     def test_the_exception_names_the_input(self, tmp_path, position):
         inputs = list(INPUTS)
         inputs[position] = _broken_copy(tmp_path)
@@ -1065,3 +1095,128 @@ class TestReaderOptionsForSeveralKindsOfSource:
     def test_an_undetected_source_keeps_every_option(self):
         kinds = [("", False), self.BRUKER]
         assert _options_that_reach(self.OPTIONS, kinds, None) == self.OPTIONS
+
+
+class TestAnOutputThatAppearsDuringTheRun:
+    """Something else wrote at the output name: the command leaves it alone."""
+
+    def test_the_command_line_does_not_move_it_aside(self, tmp_path, monkeypatch):
+        real = store_assembly.assemble
+        out = tmp_path / "scans.zarr"
+
+        def and_the_output_appears(parts, store):
+            real(parts, store)
+            out.mkdir()
+            (out / "written_by_another_run").write_text("kept", encoding="utf-8")
+
+        monkeypatch.setattr(store_assembly, "assemble", and_the_output_appears)
+        arguments = [str(INPUTS[0]), str(INPUTS[1]), str(out)]
+
+        result = CliRunner().invoke(
+            main, arguments + ["--dataset-id", "a", "--dataset-id", "b"]
+        )
+
+        assert result.exit_code == 1
+        assert (out / "written_by_another_run").read_text(encoding="utf-8") == "kept"
+        assert not (tmp_path / "scans.zarr.failed").exists()
+        kept = [path for path in tmp_path.iterdir() if ".incomplete-" in path.name]
+        assert len(kept) == 1
+        assert sorted(spatialdata.read_zarr(kept[0] / "store").tables) == [
+            "a_z0",
+            "b_z0",
+        ]
+
+
+class TestNoUpstreamWarningsFromTheAssembly:
+    """The assembly is as quiet as the one-input save it follows."""
+
+    PATTERNS = ("is not recognized as a component", "Consolidated metadata is")
+
+    def test_none_is_shown(self, tmp_path):
+        import warnings
+
+        with warnings.catch_warnings(record=True) as shown:
+            warnings.simplefilter("always")
+            assert convert_msi(
+                INPUTS[:2],
+                tmp_path / "scans.zarr",
+                dataset_id=IDS[:2],
+                resampling_config={},
+            )
+
+        texts = [str(warning.message) for warning in shown]
+        assert not [t for t in texts if any(p in t for p in self.PATTERNS)]
+
+    def test_a_caller_that_makes_them_errors_still_gets_its_store(self, tmp_path):
+        import warnings
+
+        out = tmp_path / "scans.zarr"
+        with warnings.catch_warnings():
+            for pattern in ("Object at.*is not recognized", "Consolidated metadata"):
+                warnings.filterwarnings("error", message=pattern)
+            done = convert_msi(
+                INPUTS[:2], out, dataset_id=IDS[:2], resampling_config={}
+            )
+
+        assert done is True
+        assert out.is_dir()
+
+
+def _part(dataset_id: str, images: List[str]) -> Part:
+    return Part(
+        dataset_id=dataset_id,
+        path=Path("unused"),
+        block={},
+        spatialdata_attrs=None,
+        elements={"images": images, "tables": [f"{dataset_id}_z0"]},
+        kind_attrs={},
+        zarr_format=3,
+    )
+
+
+class TestADatasetIdThatIsAnImageName:
+    """An image can have a coordinate system named after itself."""
+
+    def test_the_later_dataset_carries_the_name(self):
+        first = _part("slide", ["slide_z0_tic", "slide_optical_overview"])
+        second = _part("slide_optical_overview", ["slide_optical_overview_z0_tic"])
+
+        problem = part_problem(second, [first]) or ""
+
+        assert "\n" not in problem
+        assert "'slide_optical_overview' is also the name of an image" in problem
+        assert "of dataset 'slide'" in problem
+
+    def test_the_earlier_dataset_carries_the_name(self):
+        first = _part("slide_optical_overview", ["slide_optical_overview_z0_tic"])
+        second = _part("slide", ["slide_z0_tic", "slide_optical_overview"])
+
+        problem = part_problem(second, [first]) or ""
+
+        assert "'slide_optical_overview' is also the name of an image" in problem
+
+    def test_other_ids_pass(self):
+        first = _part("slide", ["slide_z0_tic", "slide_optical_overview"])
+        second = _part("slide_b", ["slide_b_z0_tic"])
+
+        assert part_problem(second, [first]) is None
+
+
+class TestAnEmptyInputOnTheCommandLine:
+    """An empty string is no path: it must not be read as the current folder."""
+
+    @pytest.mark.parametrize("arguments", [["", "out.zarr"], [""]])
+    def test_it_is_refused_as_an_input_that_does_not_exist(self, arguments):
+        result = CliRunner().invoke(main, arguments)
+
+        assert result.exit_code == 2
+        assert "Invalid value for 'INPUT': Path '' does not exist." in result.output
+
+    def test_it_is_refused_among_several_inputs(self, tmp_path):
+        arguments = [str(INPUTS[0]), "", str(tmp_path / "out.zarr")]
+
+        result = CliRunner().invoke(main, arguments)
+
+        assert result.exit_code == 2
+        assert "Invalid value for 'INPUT': Path '' does not exist." in result.output
+        assert list(tmp_path.iterdir()) == []

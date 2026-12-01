@@ -282,7 +282,10 @@ for region in thyra.list_regions("data/slide.d"):
 `list_datasets` says which datasets a converted store holds, and what the
 store records about each: its pixel size, its coordinate systems and the
 names of its elements. It reads a store of one dataset and a store of
-several the same way, so a tool does not have to know both layouts.
+several the same way, so a tool does not have to know both layouts. A
+store whose root attributes record no dataset id is refused with a
+`ValueError`; some stores written by early Thyra versions are of that
+kind.
 
 ```python
 import thyra

@@ -20,10 +20,12 @@ groups, and a move is a rename inside one folder.
 from __future__ import annotations
 
 import os
+import warnings
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence
 
 from ...datasets import (
     ELEMENTS_KEY,
@@ -33,6 +35,30 @@ from ...datasets import (
 )
 from ...utils.store_lifecycle import retry_on_os_error
 from ...utils.windows_paths import prepare_zarr_read_path
+
+
+@contextmanager
+def _zarr_warnings_ignored() -> Iterator[None]:
+    """Ignore what Zarr says of every SpatialData store it walks.
+
+    The two lines the one-input save ignores around the same call
+    (``_suppress_upstream_warnings`` in ``base_spatialdata_converter``):
+    a pixel shapes element holds a ``shapes.parquet`` that is no Zarr
+    node, and consolidated metadata is not yet in the Zarr 3
+    specification. Shown, they followed every conversion of several
+    inputs, and a caller that turns warnings into errors lost the call
+    after every input had been converted.
+    """
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore", message="Object at.*is not recognized", category=UserWarning
+        )
+        warnings.filterwarnings(
+            "ignore",
+            message="Consolidated metadata is currently not",
+            category=UserWarning,
+        )
+        yield
 
 
 @dataclass(frozen=True)
@@ -75,18 +101,19 @@ def read_part(dataset_id: str, path: Path) -> Part:
     import zarr
 
     read_path = prepare_zarr_read_path(path)
-    root = zarr.open_group(str(read_path), mode="r")
-    attrs = dict(root.attrs)
-    elements = element_names(root)
-    return Part(
-        dataset_id=dataset_id,
-        path=read_path,
-        block={k: v for k, v in attrs.items() if k != SPATIALDATA_ATTRS_KEY},
-        spatialdata_attrs=attrs.get(SPATIALDATA_ATTRS_KEY),
-        elements=elements,
-        kind_attrs={kind: dict(root[kind].attrs) for kind in elements},
-        zarr_format=root.metadata.zarr_format,
-    )
+    with _zarr_warnings_ignored():
+        root = zarr.open_group(str(read_path), mode="r")
+        attrs = dict(root.attrs)
+        elements = element_names(root)
+        return Part(
+            dataset_id=dataset_id,
+            path=read_path,
+            block={k: v for k, v in attrs.items() if k != SPATIALDATA_ATTRS_KEY},
+            spatialdata_attrs=attrs.get(SPATIALDATA_ATTRS_KEY),
+            elements=elements,
+            kind_attrs={kind: dict(root[kind].attrs) for kind in elements},
+            zarr_format=root.metadata.zarr_format,
+        )
 
 
 def _pixel_space_problem(part: Part) -> Optional[str]:
@@ -138,18 +165,44 @@ def _name_clash_problem(part: Part, earlier: Sequence[Part]) -> Optional[str]:
     return None
 
 
+def _image_named_as_a_dataset(part: Part, earlier: Sequence[Part]) -> Optional[str]:
+    """Why a dataset id that is another dataset's image name is refused.
+
+    An optical image the store holds no alignment for sits in a coordinate
+    system named after itself (D69). A dataset whose id is that name would
+    share the system: asked for that dataset alone, the store would hand
+    back the other dataset's image with it. Whether an image is aligned is
+    not in its name, so every image name counts.
+    """
+    for one, other in [(part, e) for e in earlier] + [(e, part) for e in earlier]:
+        images = {name.casefold() for name in other.elements.get("images", [])}
+        if one.dataset_id.casefold() in images:
+            return (
+                f"Dataset ID {one.dataset_id!r} is also the name of an image of "
+                f"dataset {other.dataset_id!r}. An image can have a coordinate "
+                "system named after itself, and the system named after a "
+                "dataset id has to hold that dataset alone: choose another id."
+            )
+    return None
+
+
 def part_problem(part: Part, earlier: Sequence[Part]) -> Optional[str]:
     """Why ``part`` cannot go into one store with ``earlier``, or ``None``.
 
-    Two refusals, each one line: a part whose ``global`` coordinate system
-    is in optical-image pixels (every dataset of a store shares ``global``,
-    in micrometres), and an element name an earlier part already uses.
+    Three refusals, each one line: a part whose ``global`` coordinate
+    system is in optical-image pixels (every dataset of a store shares
+    ``global``, in micrometres), an element name an earlier part already
+    uses, and a dataset id that is the name of another part's image.
 
     Args:
         part: The part just converted.
         earlier: The parts converted before it in the same call.
     """
-    return _pixel_space_problem(part) or _name_clash_problem(part, earlier)
+    return (
+        _pixel_space_problem(part)
+        or _name_clash_problem(part, earlier)
+        or _image_named_as_a_dataset(part, earlier)
+    )
 
 
 def datasets_attr(parts: Sequence[Part]) -> Dict[str, Dict[str, Any]]:
@@ -193,4 +246,5 @@ def assemble(parts: Sequence[Part], store: Path) -> None:
     )
     # Through a path every key opens under: one that Windows reports as
     # missing would be left out of the consolidated metadata in silence.
-    zarr.consolidate_metadata(str(prepare_zarr_read_path(store)))
+    with _zarr_warnings_ignored():
+        zarr.consolidate_metadata(str(prepare_zarr_read_path(store)))

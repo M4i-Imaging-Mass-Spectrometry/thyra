@@ -7685,7 +7685,10 @@ every table, which is the defect this entry is about. The reading rule is
 one line, `attrs["msi_datasets"][id] if "msi_datasets" in attrs else attrs`,
 and `thyra.list_datasets(store)` applies it: it returns `{dataset id:
 block}` for both layouts, and fills in `elements` for a one-input store
-from the store's own listing.
+from the store's own listing. It refuses a store whose root attributes
+record no dataset id (neither `msi_dataset_info` nor
+`conversion_options`), which some stores of early Thyra versions are: a
+block needs an id to be keyed by, and none is guessed from element names.
 
 `elements` is listed because a name prefix does not identify a dataset. The
 ids `brain` and `brain_neg` share one.
@@ -7717,6 +7720,8 @@ output. The folder has the temporary name a one-input conversion uses,
 call needs the memory of its largest input. The element folders are then
 moved into one store inside the work folder: a rename each, no copy and no
 rewrite, which is why a dataset is byte for byte what its own store holds.
+The step is as quiet as the one-input save: the two Zarr warnings that
+save ignores are ignored here too.
 The root block is written, the metadata is consolidated once, and the
 store is renamed onto the output name as the last step. Until that rename
 everything the call writes is inside the work folder.
@@ -7731,9 +7736,21 @@ folder, with the parts already converted and the partial one, is renamed to
 `<name>.failed` in one piece, and one line says so; while the call runs,
 the conversions inside it do not set their own partial stores aside. The
 reason is prefixed with the input: its position, its path and its dataset
-id. An interrupt is a failure, as for one input, also when it arrives just
+id. A call that fails before it has written anything, such as one whose
+first input is refused, leaves no folder behind, as one input does. An
+interrupt is a failure, as for one input, also when it arrives just
 after one input's own store was finished. Past the final rename the call
 has succeeded.
+
+Nothing of such a call is at the output name before the final rename. So
+after a failed run with several inputs the command line moves nothing
+that sits there: it appeared during the run, written by something else,
+and may be a finished store. `convert_msi` leaves it alone and keeps its
+own finished store in the work folder, which the error names. The
+one-input command line is not changed here: after a failure it still
+moves whatever is at the output name to `.failed`, which is the cleanup
+for a converter that writes in place, and so can still move an output
+that appeared during the run.
 
 **What is refused in one line.** Before any source is opened: a number of
 ids that is not the number of inputs, an id given twice, an id that cannot
@@ -7743,11 +7760,19 @@ that exists, and, under
 `handle_3d`, two ids of which one is the other plus `_tic` or `_pixels` (a
 volume's table carries the bare id). When the dataset that causes it has
 been converted, and before the next input is read: an element name that an
-earlier dataset already uses, and a dataset whose `global` is in
-optical-image pixels. The first of these two depends on what the sources
-hold, their planes and their optical images, so the ids alone do not decide
-it; the names are compared without regard to case. A slice converted as `a`
-and a volume converted as `a_z0` both write a table `a_z0`.
+earlier dataset already uses, a dataset id that is the name of another
+dataset's image, and a dataset whose `global` is in optical-image pixels.
+The first two depend on what the sources hold, their planes and their
+optical images, so the ids alone do not decide them; the names are
+compared without regard to case. A slice converted as `a` and a volume
+converted as `a_z0` both write a table `a_z0`. An optical image the store
+holds no alignment for has a coordinate system named after itself (D69),
+so a dataset with that name as its id would share the system with it.
+Whether an image is aligned is not in its name, so every image name
+counts.
+
+The same input may be given twice under two ids. Nothing forbids two
+datasets from one source, and the call does not look into why.
 
 **A dataset in optical-image pixels is refused beside another one.** A
 FlexImaging alignment places a dataset in the pixels of its optical scan
@@ -7808,9 +7833,16 @@ again but for the timestamp. The test suite holds all of this.
 
 **A one-input store does not change, measured.** The one-input route of
 `convert_msi` is not edited: the new code runs only for a list of two or
-more inputs, and the command line hands one input on as it did. One thing
-differs for one input on the command line: `--dataset-id` given twice is
-refused, where the last one used to win in silence. Every
+more inputs, and the command line hands one input on as it did. Three
+things differ for one input on the command line. `--dataset-id` given
+twice is refused, where the last one used to win in silence. A third path
+is a second input now, so `thyra a.imzML out.zarr extra` is no longer
+refused as an unexpected extra argument: it is refused because the input
+`out.zarr` does not exist, or because two inputs need two dataset ids.
+And the usage line reads `INPUT... OUTPUT`. The other refusals keep their
+words and their order, checked against the code before this entry: no
+path, one path alone, a path that does not exist, an empty path, a bad
+dataset id, and a bad pixel size beside any of them. Every
 committed fixture that converts was written by the code before this entry
 and by the code with it, and compared with the same harness:
 

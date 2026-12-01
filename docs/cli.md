@@ -583,10 +583,13 @@ thyra pos.imzML neg.imzML brain.zarr --dataset-id pos --dataset-id neg
 - Every other option applies to every input.
 - The run is all or nothing. If one input fails, no store is written,
   the run exits `1` and the message names the input. What the run wrote
-  until then is moved to one `<output>.zarr.failed` folder.
+  until then is moved to one `<output>.zarr.failed` folder; a run that
+  wrote nothing leaves none. Something that appears at the output name
+  during the run is left where it is.
 - Refused in one line: a number of `--dataset-id` options that is not the
   number of inputs, an id given twice, the id `global`, two ids that
-  would give two elements one name, and an input that is aligned to a
+  would give two elements one name, an id that is the name of another
+  dataset's image, and an input that is aligned to a
   FlexImaging optical image. Such inputs go into one store from Python
   only, with `apply_optical_alignment=False`.
 

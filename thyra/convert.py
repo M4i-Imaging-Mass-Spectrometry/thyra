@@ -1528,6 +1528,22 @@ def _remove_work_folder(work: Path) -> None:
         )
 
 
+def _set_work_folder_aside(work: Path, output: Path) -> None:
+    """Move what a failed call wrote to ``<output>.failed``, if it wrote.
+
+    The work folder is made before the first source is opened. A call
+    refused on its first input has put nothing into it, and one input
+    refused the same way leaves nothing behind: so an empty work folder is
+    removed, where moving it would leave an empty ``.failed`` folder, and
+    one more for every retry, each announced as an incomplete output.
+    """
+    try:
+        work.rmdir()
+    except OSError:
+        # Not empty, or not there: the move is a no-op for the second.
+        quarantine_partial_store(work, output)
+
+
 def _tidy_after_success(work: Path, output: Path) -> None:
     """Remove the work folder of a call whose store is in place.
 
@@ -1671,7 +1687,7 @@ def _run_several(
         if outcome.placed:
             _tidy_after_success(work, output)
         elif not outcome.keep_work:
-            quarantine_partial_store(work, output)
+            _set_work_folder_aside(work, output)
 
 
 def _convert(

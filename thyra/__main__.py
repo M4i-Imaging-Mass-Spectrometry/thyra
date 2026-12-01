@@ -34,7 +34,7 @@ import re  # noqa: E402
 import warnings  # noqa: E402
 from math import isfinite  # noqa: E402
 from pathlib import Path  # noqa: E402
-from typing import Any, Dict, List, Literal, Optional, Tuple, Union  # noqa: E402
+from typing import Any, Dict, List, Literal, Optional, Tuple, Union, cast  # noqa: E402
 
 import click  # noqa: E402
 
@@ -149,13 +149,14 @@ def _dataset_ids_for(dataset_id: Tuple[str, ...], n_inputs: int) -> List[str]:
     return list(dataset_id)
 
 
-#: What click checked of INPUT when it was one argument: the path exists
-#: and can be read.
+#: What click made of INPUT and of OUTPUT when each was one argument: a
+#: path that exists and can be read, and a path.
 _EXISTING_PATH = click.Path(exists=True, path_type=Path)
+_ANY_PATH = click.Path(path_type=Path)
 
 
 def _positional_paths(
-    input: Tuple[Path, ...], output: Optional[Path]
+    input: Tuple[str, ...], output: Optional[str]
 ) -> Tuple[List[Path], Path]:
     """The inputs and the output, refused as they were with one INPUT.
 
@@ -165,20 +166,26 @@ def _positional_paths(
     and checked here, in the order and the words of the two-argument
     command: no path is a missing INPUT, a path that does not exist is an
     invalid INPUT, and one path alone lacks its OUTPUT.
+
+    The arguments arrive as the strings that were typed. An empty string
+    made into a ``Path`` is the current folder, which exists: checked as a
+    path it would pass, and a current folder that is itself a readable
+    input would be converted though nobody named it.
     """
     ctx = click.get_current_context(silent=True)
     if output is None:
         raise click.UsageError("Missing argument 'INPUT'.", ctx=ctx)
-    for path in list(input) or [output]:
+    inputs: List[Path] = []
+    for raw in list(input) or [output]:
         try:
-            _EXISTING_PATH.convert(str(path), None, ctx)
+            inputs.append(cast(Path, _EXISTING_PATH.convert(raw, None, ctx)))
         except click.BadParameter as exc:
             raise click.BadParameter(
                 exc.message, ctx=ctx, param_hint="'INPUT'"
             ) from None
     if not input:
         raise click.UsageError("Missing argument 'OUTPUT'.", ctx=ctx)
-    return list(input), output
+    return inputs, cast(Path, _ANY_PATH.convert(output, None, ctx))
 
 
 def _checked_dataset_ids(
@@ -929,7 +936,9 @@ def _quarantine_partial_output(output: Path) -> None:
     quarantine_partial_output(output)
 
 
-def _handle_post_conversion(success: bool, output: Path) -> bool:
+def _handle_post_conversion(
+    success: bool, output: Path, several_inputs: bool = False
+) -> bool:
     """Report the conversion result, quarantining a partial store on failure.
 
     Returns whether the run succeeded. There are no fallible post-conversion
@@ -937,13 +946,21 @@ def _handle_post_conversion(success: bool, output: Path) -> bool:
     process exit status off the return value rather than off ``convert_msi``'s
     bool, so the next step added here has to report its failure instead of
     dropping it on the floor the way ``--optimize-chunks`` did.
+
+    After a failed run with several inputs nothing at the output name is
+    moved. Such a run writes only inside its work folder until the final
+    rename, so what sits at the output name is not its partial store: it
+    appeared during the run, written by something else, and may be a
+    finished store. ``convert_msi`` leaves it alone for that reason, and
+    moving it here would undo that.
     """
     if success:
         logger.info(f"Conversion completed successfully. Output stored at {output}")
         return True
 
     logger.error("Conversion failed.")
-    _quarantine_partial_output(output)
+    if not several_inputs:
+        _quarantine_partial_output(output)
     return False
 
 
@@ -1074,17 +1091,10 @@ class GroupedCommand(click.Command):
 
 @click.command(cls=GroupedCommand)
 @click.version_option(version=__version__, prog_name="thyra")
-# Both checked by _positional_paths, which says why click does not.
-@click.argument(
-    "input",
-    nargs=-1,
-    required=False,
-    metavar="INPUT...",
-    type=click.Path(path_type=Path),
-)
-@click.argument(
-    "output", required=False, metavar="OUTPUT", type=click.Path(path_type=Path)
-)
+# Both taken as typed and checked by _positional_paths, which says why
+# click does not.
+@click.argument("input", nargs=-1, required=False, metavar="INPUT...", type=str)
+@click.argument("output", required=False, metavar="OUTPUT", type=str)
 # -- Conversion --
 @click.option(
     "--format",
@@ -1439,8 +1449,8 @@ class GroupedCommand(click.Command):
     ),
 )
 def main(
-    input: Tuple[Path, ...],
-    output: Optional[Path],
+    input: Tuple[str, ...],
+    output: Optional[str],
     format: str,
     dataset_id: Tuple[str, ...],
     sample_id: Optional[str],
@@ -1495,7 +1505,7 @@ def main(
     'thyra report STORE' writes an HTML overview of one.
     """
     # Validate all parameters
-    inputs, output = _positional_paths(input, output)
+    inputs, output_path = _positional_paths(input, output)
     dataset_ids = _checked_dataset_ids(len(inputs), dataset_id, pixel_size)
     _validate_resampling_params(
         resample_bins,
@@ -1536,8 +1546,8 @@ def main(
     _validate_mobility_grid_params(mobility_bins, mobility_min, mobility_max)
     for each_input in inputs:
         _validate_input_path(each_input)
-    _validate_output_path(output)
-    _validate_log_file(log_file, output)
+    _validate_output_path(output_path)
+    _validate_log_file(log_file, output_path)
 
     # Configure logging. The log file's folder is created here, as the
     # store's is, rather than ending the run in a traceback (issue #525).
@@ -1634,7 +1644,7 @@ def main(
         success = convert_msi(
             # One input goes in as it always did; several, as a list.
             str(inputs[0]) if len(inputs) == 1 else [str(path) for path in inputs],
-            str(output),
+            str(output_path),
             format_type=format,
             dataset_id=dataset_ids[0] if len(inputs) == 1 else dataset_ids,
             pixel_size_um=pixel_size,
@@ -1661,7 +1671,7 @@ def main(
         logger.error("Interrupted.")
         success = False
 
-    ok = _handle_post_conversion(success, output)
+    ok = _handle_post_conversion(success, output_path, len(inputs) > 1)
 
     # Surface failure to the shell: without this a script or CI wrapper
     # calling `thyra` sees success even though nothing usable was written.
