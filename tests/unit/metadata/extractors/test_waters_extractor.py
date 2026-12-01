@@ -852,6 +852,33 @@ class TestRegionRuns:
             "y": "stage positions",
         }
 
+    def test_positions_the_scans_report_are_not_given_a_source(self):
+        # The key is written only for a run placed from the line file of a
+        # stage script (D94); every other store stays as it was.
+        mock_ml, handle, grid, ft, ms = _make_grid_and_ml()
+        extractor = WatersMetadataExtractor(
+            mock_ml, handle, Path("/test/data.raw"), grid, ft, ms
+        )
+
+        assert "position_source" not in extractor.get_comprehensive().format_specific
+
+    def test_a_run_placed_from_a_line_file_says_so(self):
+        mock_ml, handle, grid, ft, ms = _make_grid_and_ml()
+        source = {"source": "stage_script_line_file", "file": "1_2_wrensdataMALDI.txt"}
+        placed = _grid_from_scan_map(grid.scan_map, position_source=source)
+        extractor = WatersMetadataExtractor(
+            mock_ml, handle, Path("/test/data.raw"), placed, ft, ms
+        )
+
+        specific = extractor.get_comprehensive().format_specific
+
+        assert specific["position_source"] == source
+        assert specific["position_source"] is not source
+        assert specific["pixel_size_source"] == {
+            "x": "stage script file",
+            "y": "stage script file",
+        }
+
     def test_a_spot_run_still_states_no_pixel_size(self):
         extractor, grid = self._grid(spot=True)
 
