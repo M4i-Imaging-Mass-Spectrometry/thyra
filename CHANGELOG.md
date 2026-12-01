@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## [4.9.0](https://github.com/M4i-Imaging-Mass-Spectrometry/thyra/compare/v4.8.1...v4.9.0) (2026-12-01)
+
+
+### Features
+
+* **convert:** several inputs of one experiment go into one store ([#582](https://github.com/M4i-Imaging-Mass-Spectrometry/thyra/issues/582)) ([c984b2b](https://github.com/M4i-Imaging-Mass-Spectrometry/thyra/commit/c984b2b47f1a91de064fe059cb89da146910e92d))
+* **convert:** the pixel size override takes an x and y pair ([#578](https://github.com/M4i-Imaging-Mass-Spectrometry/thyra/issues/578)) ([e02bafd](https://github.com/M4i-Imaging-Mass-Spectrometry/thyra/commit/e02bafddd7676fdb893e79b6521ef4d542df3363))
+
+
+### Bug Fixes
+
+* **mobility:** filter non-finite values in MobilityAxis.to_uns() range ([#579](https://github.com/M4i-Imaging-Mass-Spectrometry/thyra/issues/579)) ([46f1615](https://github.com/M4i-Imaging-Mass-Spectrometry/thyra/commit/46f1615bdea13761c3166e436dd5efd248c2e32b))
+
 ## [4.8.1](https://github.com/M4i-Imaging-Mass-Spectrometry/thyra/compare/v4.8.0...v4.8.1) (2026-11-26)
 
 
