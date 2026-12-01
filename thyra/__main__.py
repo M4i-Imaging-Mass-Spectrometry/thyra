@@ -1178,13 +1178,14 @@ class GroupedCommand(click.Command):
     default=None,
     help=(
         "When the source isolates several precursors per pixel in disjoint "
-        "mobility slices (Bruker PASEF), also write them split apart as a "
+        "mobility slices (Bruker PASEF or iprm-PASEF), also write them split "
+        "apart as a "
         "demultiplexed sibling table next to the summed MSI table "
         "(default: enabled, since the summed spectrum of such a pixel mixes "
         "unrelated fragment spectra; fed from the summed table's own passes, "
-        "nothing on a source that is not MS/MS). The split adds back up to "
-        "the summed table "
-        "exactly under the default --tdf-spectrum scan_sum"
+        "nothing on a source that is not MS/MS). Under the default "
+        "--tdf-spectrum scan_sum the split adds back up to the summed table "
+        "exactly when the windows cover every scan that carries ion current"
     ),
 )
 @click.option(

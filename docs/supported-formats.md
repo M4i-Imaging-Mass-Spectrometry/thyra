@@ -270,7 +270,7 @@ assumed charge of 1 (see
 **MS/MS acquisitions convert, and say so.** `Frames.MsMsType` tells a survey
 frame from a fragment one. The precursor detail comes from `PasefFrameMsMsInfo`
 (PASEF frames, type 8), from `DiaFrameMsMsWindows` (DIA frames, type 9, as
-diaPASEF writes them) or from `FrameMsMsInfo` (single-precursor frames). What is read lands in `uns["msms_schedule"]` and in
+diaPASEF and `iprm-PASEF` write them) or from `FrameMsMsInfo` (single-precursor frames). What is read lands in `uns["msms_schedule"]` and in
 `msi_metadata.ms_analysis.fragmentation`: the MS level, each isolation window's
 target m/z and offsets, the collision energy, and -- for PASEF and DIA frames
 -- the mobility scan range each window occupies. A window whose values are not
@@ -283,15 +283,22 @@ The MSI table is still the whole frame summed, so on a scheduled PASEF method
 that isolates several precursors at every pixel it holds fragments of all of
 them at once, and conversion says so at `WARNING`. **`--msms-table` splits them
 apart** into a `{table}_msms` sibling of `(precursor, fragment)` features: each
-window owns a disjoint slice of the mobility ramp, so every recorded point
-belongs to exactly one precursor and the split is a filter on the scan number,
-not a deconvolution -- the per-precursor columns of a pixel add back up to what
-the summed table holds there. This is the shape a targeted MALDI MS/MS imaging
-run has: a scheduled precursor list, fragmented at every pixel. The MS/MS
-images measured so far store it as PASEF frames. Bruker's `iprm-PASEF` is
-reported to use type-9 frames instead. Thyra splits those too when they share
-one DIA window group, but no MALDI `iprm-PASEF` run has been measured yet:
-that split is tested on a synthetic file only. A type-9 run that also keeps
+window owns a disjoint slice of the mobility ramp, so a recorded point
+belongs to at most one precursor and the split is a filter on the scan number,
+not a deconvolution -- a precursor's columns hold exactly what was recorded
+inside its window. Where the windows cover every scan that carries ion
+current, the per-precursor columns of a pixel add back up to what the summed
+table holds there; `uns["demultiplexed_current"]` says how much they hold.
+This is the shape a targeted MALDI MS/MS imaging
+run has: a scheduled precursor list, fragmented at every pixel. The first
+MS/MS images measured store it as PASEF frames, and there the split holds all
+of the ion current. The runs measured from Bruker's released `iprm-PASEF`
+store type-9 frames of one DIA window group instead, with no survey frames,
+and Thyra splits those too. These are the three public `iprm-PASEF` runs of
+MassIVE MSV000097837 (timsTOF fleX, 3 to 5 precursors, about 12,000 pixels
+each): all three are split, and the split holds 50 to 56% of the ion current. The instrument also
+records ions outside the scheduled windows; those stay in the summed table
+only. A type-9 run that also keeps
 survey frames is refused for now. A spot's survey and fragment frames are
 then summed into one pixel, and conversion says so at `WARNING`. Thyra refuses, by name and without writing a
 table, when the schedule varies per pixel, when the windows overlap or carry no

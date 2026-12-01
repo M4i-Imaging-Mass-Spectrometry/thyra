@@ -762,7 +762,7 @@ def _create_reader(
         lossless_tables: Names the sibling tables being written that need
             the summed spectrum to keep all of the ion current
             (``"mobility grid"``, ``"demultiplexed MS/MS"``), so each of
-            them adds back up to the summed one exactly; empty when none.
+            them can add back up to the summed one exactly; empty when none.
 
     Returns:
         Tuple of (reader instance, detected format string)

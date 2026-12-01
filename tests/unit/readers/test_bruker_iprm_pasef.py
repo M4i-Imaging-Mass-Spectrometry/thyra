@@ -1,9 +1,9 @@
 """Type-9 fragment frames: the DIA window tables, and survey frames on a spot.
 
 PASEF frames (``MsMsType = 8``) list their windows per frame in
-``PasefFrameMsMsInfo``. Type-9 frames -- diaPASEF, and reportedly MALDI
-iprm-PASEF -- name a window group in ``DiaFrameMsMsInfo``, and the group's windows live
-in ``DiaFrameMsMsWindows``. Such a run can also hold survey frames
+``PasefFrameMsMsInfo``. Type-9 frames -- diaPASEF, and the MALDI
+iprm-PASEF runs measured -- name a window group in ``DiaFrameMsMsInfo``, and
+the group's windows live in ``DiaFrameMsMsWindows``. Such a run can also hold survey frames
 (``MsMsType = 0``) on the same raster spots as its fragment frames.
 
 The schedule is read from the DIA tables (D37). Survey frames among the

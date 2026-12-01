@@ -139,9 +139,9 @@ precursor 0, one value per pixel.
   range can lap. Their drift time then says little about their mobility.
 - diaPASEF and data-dependent PASEF runs give the spectra table only. Their
   list of precursors changes from pixel to pixel.
-- MALDI iprm-PASEF runs from the released Bruker software have been tested
-  on a synthetic file only. If you have one, please
-  [get in touch](https://github.com/M4i-Imaging-Mass-Spectrometry/thyra/issues).
+- On a MALDI iprm-PASEF run, the MS/MS table holds about half the
+  signal. The spectra table holds all of it. Measured on MassIVE
+  MSV000097837.
 
 ## Go deeper
 

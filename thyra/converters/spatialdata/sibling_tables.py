@@ -1196,7 +1196,8 @@ class SiblingTables:
         """Say how much of the summed table's ion current the split holds.
 
         The two tables agree exactly under ``--tdf-spectrum scan_sum``,
-        which writing this table now selects; under an explicit
+        which writing this table now selects, when the windows cover every
+        scan that carries ion current (D95); under an explicit
         ``vendor_centroid`` they do not, because the vendor peak picker
         drops the index bins it assigns to no peak while the split reads
         raw scans, so the

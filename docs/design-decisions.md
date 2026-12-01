@@ -24,7 +24,9 @@ the entry states what it waits on, and until that arrives it binds nothing.
 one, otherwise the vendor's picked spectrum. It applies no peak picking of
 its own.
 
-**Status:** Implemented 2026-09-07. The Bruker TDF default changed from
+**Status:** Implemented 2026-09-07. Amended by D95: the MS/MS blocks add
+back up only where the windows cover every scan that carries ion current.
+The Bruker TDF default changed from
 `vendor_centroid` to `scan_sum`; the centroid stays available through
 `--tdf-spectrum vendor_centroid`. Every other row of the table below was
 already what the code does.
@@ -138,7 +140,8 @@ flag buys the old size back.
 
 ## D2. The MS/MS table is written by default when the schedule qualifies
 
-**Status:** Implemented 2026-09-07. `--msms-table` is the default; the
+**Status:** Implemented 2026-09-07. Amended by D95: on an iprm-PASEF run
+the split holds part of the ion current. `--msms-table` is the default; the
 table is written for a Bruker PASEF acquisition with a constant,
 non-overlapping schedule of at least two precursors and refused, with the
 reason logged, on everything else. `--no-msms-table` opts out.
@@ -3160,7 +3163,8 @@ of every other reader do not change.
 ## D37. Type-9 fragment frames take their isolation windows from the DIA tables
 
 **Status:** Implemented (2026-10-12). Supersedes the statement in D2 that
-`DiaFrameMsMsWindows` is not read.
+`DiaFrameMsMsWindows` is not read. Amended by D95, which measured real
+MALDI iprm-PASEF runs.
 
 **Decision.** The TDF reader reads the isolation windows of `MsMsType = 9`
 frames. Each such frame names a window group in `DiaFrameMsMsInfo`, and
@@ -7973,3 +7977,76 @@ path, so the long-path warning can appear for an output whose own store
 would not need it. The files do not say how the scans of two filters
 interleave, so nothing in the store orders rows across datasets:
 `obs["acquisition_order"]` counts from 0 in each.
+
+## D95. The precursor split of an iprm-PASEF run holds the scheduled windows only
+
+**Status:** Implemented (2026-12-01): a measurement, with no code and no
+store change. Supersedes the first known limit of D37 ("no MALDI iprm-PASEF
+run has been measured") and answers its fourth for these runs: they do not
+use `PrmFrameMsMsInfo`. Narrows what D1, D2, D34 and D37 say about the
+blocks of a split adding back up to the summed table. That holds where the
+windows cover every scan that carries ion current, which the PASEF runs
+measured do and these iprm-PASEF runs do not. What stays exact everywhere
+is each block: it holds the current inside its window.
+
+**Decision.** On a MALDI iprm-PASEF run, a precursor's block in
+`{table}_msms` holds what was recorded inside the scan range its window
+states in `DiaFrameMsMsWindows`, and nothing else. Ion current recorded
+outside every window stays in the summed table and is given to no
+precursor. `uns["demultiplexed_current"]` says how much the split holds,
+and the conversion says it at `WARNING`.
+
+**What was measured.** The three iprm-PASEF runs of MassIVE MSV000097837
+(timsTOF fleX, acquisition software version 6.0.3, a fungal-bacterial co-culture,
+doi:10.1021/acs.analchem.5c02787), converted with the defaults:
+
+| run | frames | `MsMsType` | window groups | precursors | pixels | `{table}_msms` | `current_ratio` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| precursors 1 | 12,172 | 9 only | 1 | 4 | 12,172 | written, 362,658 columns | 0.557 |
+| precursors 2 | 12,173 | 9 only | 1 | 5 | 12,173 | written, 478,971 columns | 0.504 |
+| precursors 3 | 12,173 | 9 only | 1 | 3 | 12,173 | written, 323,242 columns | 0.533 |
+
+This is the layout D37 split on a synthetic file: every frame is of type
+9, all frames name one window group, and there are no survey frames. The
+files have no `PasefFrameMsMsInfo` table, and their `PrmFrameMsMsInfo` and
+`FrameMsMsInfo` tables are empty.
+One frame per raster position, seven regions, positive mode. The windows are 36 to 64
+scans wide on a ramp of 2,274 scans and do not touch each other.
+
+Read from the raw scans, a block is exact: on the first 128 pixels of each
+run, the columns of every precursor add up to the current inside its
+window, and the summed table less the split is the current outside every
+window (the gated test below). In every block of the full runs, less than
+0.6% of the current lies more than 3 Da above the precursor m/z.
+
+The split does not add back up, because the windows hold about half of the
+current. The rest was recorded between and beside them. On run 1, read
+from every tenth frame, the current sits in five stretches of the ramp, 46
+to 177 scans long, with gaps of 17 to 26 scans that hold almost none. Four
+of the stretches each contain one window and begin well before it. Ions
+within about 1 Da of a target's own m/z arrive outside its window too: 96%
+of them fall inside for one target of run 1, 28% for another, 13% for one
+of run 3. So the instrument records for longer than a window says, and
+`analysis.tdf` does not say what it isolated there.
+
+**The objection.** Give the current between two windows to the nearer
+one, so the split adds back up. It did not win. The scan range is the
+mobility range the method chose for a compound, and ions of the same m/z
+at another mobility are what that choice leaves out. Which target the
+quadrupole was set to between two windows is not in `analysis.tdf`, so a
+wider block would hold a guess. D2 refuses a split that is not exact.
+
+**Known limits.**
+
+- One data set, one instrument, one software version, positive mode. What
+  another version of the acquisition software stores is not known.
+- The windows of these runs never touch, so the half-open reading of a
+  scan range (D37) is still not compared with a vendor output.
+- The method stored with run 1 lists each precursor with an m/z and a 1/K0
+  range 0.04 wide, which is the window the database states. It does not
+  say what the quadrupole does between two windows.
+- The split was not compared with the vendor's own per-precursor output.
+- An iprm-PASEF run that keeps survey frames has still not been seen.
+
+The test is `tests/integration/test_bruker_iprm_pasef_real_data.py`. It
+runs when `THYRA_BRUKER_IPRM_PASEF_DATASET` names one of these runs.

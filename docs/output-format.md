@@ -854,7 +854,7 @@ if "msms_schedule" in msi_table.uns:
 
 When the source isolates several precursors per pixel in **disjoint
 mobility scan ranges** (Bruker PASEF frames, or type-9 frames of one DIA
-window group, the layout MALDI `iprm-PASEF` is reported to use: a scheduled
+window group, the layout the MALDI `iprm-PASEF` runs measured use: a scheduled
 list of precursors serially fragmented at every pixel), Thyra also writes
 them split apart as a
 sibling table, `{table}_msms`, by default (`--no-msms-table` opts out; see
@@ -888,6 +888,9 @@ than the summed table. A schedule whose windows leave out scans that carry
 current puts that current in no block, so the split holds less. Every
 acquired PASEF schedule measured so far covers all of it (see
 [Design Decisions](design-decisions.md#d2-the-msms-table-is-written-by-default-when-the-schedule-qualifies)).
+The `iprm-PASEF` runs measured do not: the instrument records ions between
+the scheduled windows too, and the split holds 50 to 56% of the current (see
+[Design Decisions](design-decisions.md#d95-the-precursor-split-of-an-iprm-pasef-run-holds-the-scheduled-windows-only)).
 
 ```python
 msms = sdata.tables["msi_dataset_z0_msms"]
@@ -988,7 +991,8 @@ ion current the split holds: `current_ratio` over the whole image, and
 `--tdf-spectrum scan_sum` it is exactly `1.0` when the windows cover every
 scan that carries current, and **below** 1 when they do not: the synthetic
 type-9 test fixture, whose three windows span scans 60 to 180 of a
-240-scan ramp, gives 0.92.
+240-scan ramp, gives 0.92, and the three real `iprm-PASEF` runs of MassIVE
+MSV000097837 give 0.50 to 0.56.
 Under an explicit `--tdf-spectrum vendor_centroid` it is **above** 1 -- the
 vendor peak picker drops the index bins it assigns to no peak while the
 split reads raw scans,
@@ -1016,9 +1020,9 @@ ion current, one bounded pass over each.
       the output (`.thyra_msms_*`) -- so memory is the count array
       (`4 bytes x precursors x mass bins`, at most 1 GB) plus one frame,
       whatever the pixel count. Those are the summed table's own two passes, fed from
-      the same frame read, so the split adds no read of the source. The largest acquisition this has run on is still 713
-      pixels with 15 precursors; `var` grows with the occupied pairs.
-    - **Two acquired schedules have been tested, from one instrument.** 15
+      the same frame read, so the split adds no read of the source. The largest acquisitions this has run on are 12,173
+      pixels with 5 precursors and 713 pixels with 15; `var` grows with the occupied pairs.
+    - **Two acquired PASEF schedules have been tested, from one instrument.** 15
       precursors in positive mode and 13 in negative sharing none of them,
       over four images of 487 to 713 pixels, plus a third shape made by
       deleting one window from a copy, the single-precursor refusal on a
@@ -1027,10 +1031,14 @@ ion current, one bounded pass over each.
       [Design Decisions](design-decisions.md#d2-the-msms-table-is-written-by-default-when-the-schedule-qualifies)).
       All four come from the same instrument and method family, and none
       exceeds 713 pixels.
-    - **Type-9 (DIA-layout) frames are tested on a synthetic file only.** No
-      MALDI `iprm-PASEF` run has been converted yet, so which frame type it
-      writes is not confirmed. The split of a one-group schedule is checked
-      point by point on the synthetic fixture. A run whose survey frames
+    - **Type-9 (DIA-layout) frames are measured on one public data set.** The
+      three MALDI `iprm-PASEF` runs of MassIVE MSV000097837 store type-9
+      frames of one window group and no survey frames, with 3 to 5
+      precursors over about 12,000 pixels each. The windows hold 50 to 56%
+      of the ion current. On the first 128 pixels of each run, each block
+      holds exactly the current inside its window. The split of a
+      one-group schedule is also checked
+      point by point on a synthetic fixture. A run whose survey frames
       share spots with fragment frames is refused, and those pixels sum both
       MS levels (said at `WARNING`). Windows in `PrmFrameMsMsInfo`
       (prm-PASEF) are not read.
