@@ -86,7 +86,7 @@ thyra input.imzML output.zarr && python analyse.py output.zarr
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--pixel-size FLOAT` | auto-detect | Pixel size in micrometers, applied to **both** axes. Auto-detection keeps the source's own x and y pitch separately, so an anisotropic raster stays anisotropic; passing this declares it square |
+| `--pixel-size SIZE` | auto-detect | Pixel size in micrometers. One number (`40`) applies to **both** axes and declares the raster square. Two numbers joined by the letter `x` (`40x150`) give x, then y, for pixels that are not square. Auto-detection keeps the source's own x and y pitch separately; a size given here replaces both. Anything else, a zero and a negative value are refused before the source is opened |
 | `--region TEXT` | all | Convert one region of a timsTOF `.d`, by `.mis` Area Name or by DB RegionNumber. Checked against the dataset's own region list whether it has one region or several; a value that matches no Area Name is read as a RegionNumber, and says so. A name two Areas share is refused: pass the RegionNumber. On a Waters `.raw` it takes the number of a region the method file declares, counted from 1. Every other format refuses it; [`list_regions`](api.md#listing-regions) lists the regions of any input |
 | `--resample / --no-resample` | enabled | Mass axis resampling. With `--no-resample`, each resampling option given beside it is logged as ignored |
 | `--include-optical / --no-optical` | enabled | Include optical images in output |
@@ -110,6 +110,9 @@ thyra input.imzML output.zarr
 
 # Specify pixel size manually (when metadata is unavailable)
 thyra input.imzML output.zarr --pixel-size 25
+
+# Pixels that are not square: 40 um along x, 150 um along y
+thyra linescan.imzML output.zarr --pixel-size 40x150
 
 # Convert one region, named the way flexImaging names it
 thyra data.d output.zarr --region 03
@@ -563,7 +566,8 @@ thyra volume.imzML output.zarr --handle-3d --pixel-size 50 --z-spacing 20
 
 ### Set `--z-spacing` whenever you know it
 
-`--pixel-size` is the **in-plane** raster pitch. It says nothing about how far
+`--pixel-size` is the **in-plane** raster pitch, one number or `40x150` for x
+and y. It says nothing about how far
 apart consecutive slices are: that distance is set by the microtome that cut the
 sections, not by the stage that rastered them, and the two match only by
 coincidence.
@@ -750,8 +754,13 @@ covers.
   position that was never measured is grey, so it cannot be taken for a
   measured pixel with no signal.
 - **Size.** The image covers the bounding box of the measured pixels. A small
-  raster is enlarged by a whole factor, each pixel becoming a square block. A
-  large one is written pixel for pixel.
+  raster is enlarged by a whole factor, each pixel becoming one block of its
+  colour. A large one keeps every pixel.
+- **Pixel shape.** A pixel is drawn as wide and as tall as the store's
+  `pixel_size_x_um` and `pixel_size_y_um` say, so the image has the
+  proportions of the measured area. When the two differ, the image states
+  both. A ratio above 1 to 20 is drawn as 1 to 20, and the image says so. A
+  store that states no usable size is drawn with square pixels.
 - **Which table.** The image is read from the table of spectra, which is
   recognised by its `var` columns and not by its name. The ion mobility and
   MS/MS tables are never drawn. A store with one table of spectra per slice
@@ -797,6 +806,9 @@ The page holds, in this order:
 5. The optical images, reduced, when the store has any.
 6. Every table with its kind and shape, so ion mobility and MS/MS tables are
    visible.
+
+The TIC image and the ion images follow the pixel shape as `ion-image` does;
+the line under the store's name states both sizes when they differ.
 
 A store with one table of spectra per slice repeats items 1 to 4 for each.
 A table whose matrix is not stored column by column, which only old Thyra
