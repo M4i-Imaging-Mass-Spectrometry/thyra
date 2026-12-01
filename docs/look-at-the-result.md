@@ -164,5 +164,6 @@ Interactive(sdata)
   single spectra, slices and metadata, as a notebook.
 - [Analyse the result with scanpy and squidpy](analyse-with-scanpy-and-squidpy.md):
   clusters and spatial patterns.
+- [Open the result in R](open-in-r.md): the spectra in R and in Cardinal.
 - [Output format](output-format.md): every part of the result, in full
   detail.

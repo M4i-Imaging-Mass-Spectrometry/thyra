@@ -60,7 +60,9 @@ snippets on this page assume a 2D store. See
 A table is a plain Zarr group. Its layout is the
 [AnnData on-disk format](https://anndata.readthedocs.io/en/stable/fileformat-prose.html).
 A reader in any language can open `tables/<table name>` on its own and
-ignore the rest of the store. It needs these arrays:
+ignore the rest of the store. In R, packages do this already:
+[Open the result in R](open-in-r.md) shows them. A reader of its own needs
+these arrays:
 
 | Array | Holds |
 |---|---|
