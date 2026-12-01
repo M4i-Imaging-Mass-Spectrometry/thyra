@@ -98,7 +98,8 @@ One folder ending in `.zarr`, holding:
   METASPACE submission file
 
 Thyra handles datasets larger than your computer's memory, slides with
-several regions, and 3D data.
+several regions, and 3D data. Several files of one experiment, such as one
+for each polarity, can go into one result.
 
 ## Ion mobility and MS/MS
 
