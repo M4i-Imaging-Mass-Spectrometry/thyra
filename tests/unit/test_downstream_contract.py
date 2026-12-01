@@ -9,6 +9,12 @@ the same store is read lazily.
 The call is ``convert_msi`` with the keywords ``input_path``,
 ``output_path``, ``format_type``, ``dataset_id`` and ``resampling_config``,
 and it relies on a truthy return that is ``True`` and not just truthy.
+
+The same call with a list of inputs and a list of ids writes one store
+that holds one dataset per input (issue #571). The last class pins that
+shape: the same keywords, the same ``True``, each dataset's elements under
+the names its own store gives them, and the root attributes moved under
+``msi_datasets``.
 """
 
 from __future__ import annotations
@@ -19,6 +25,7 @@ from pathlib import Path
 import pytest
 import spatialdata
 
+from thyra import list_datasets
 from thyra.convert import convert_msi
 from thyra.errors import ConversionRefused
 
@@ -105,3 +112,62 @@ class TestAnUnknownKeyword:
     def test_it_raises_a_refusal_naming_it_on_request(self, tmp_path):
         with pytest.raises(ConversionRefused, match="'bogus_keyword'"):
             _convert(tmp_path / "out.zarr", {}, bogus_keyword=1, raise_on_failure=True)
+
+
+_SECOND_FIXTURE = _FIXTURE.with_name("iontof_sparse.imzML")
+
+
+@pytest.fixture(scope="module")
+def two_scan_store(tmp_path_factory):
+    out = tmp_path_factory.mktemp("downstream") / "two_scans.zarr"
+    result = convert_msi(
+        input_path=[_FIXTURE, _SECOND_FIXTURE],
+        output_path=out,
+        format_type="spatialdata",
+        dataset_id=["scan_a", "scan_b"],
+        resampling_config={},
+    )
+    assert result is True
+    return out
+
+
+class TestSeveralInputsInOneCall:
+    def test_the_element_names(self, two_scan_store):
+        sdata = spatialdata.read_zarr(two_scan_store)
+        assert sorted(sdata.tables) == ["scan_a_z0", "scan_b_z0"]
+        assert sorted(sdata.images) == ["scan_a_z0_tic", "scan_b_z0_tic"]
+        assert sorted(sdata.shapes) == ["scan_a_z0_pixels", "scan_b_z0_pixels"]
+
+    def test_the_root_attributes_sit_under_each_dataset(self, two_scan_store):
+        attrs = spatialdata.read_zarr(two_scan_store).attrs
+        assert "pixel_size_x_um" not in attrs
+        assert list(attrs["msi_datasets"]) == ["scan_a", "scan_b"]
+        block = attrs["msi_datasets"]["scan_a"]
+        assert block["pixel_size_detection_info"]["detected_x_um"] == 50.0
+        assert block["pixel_size_x_um"] == 50.0
+        assert block["pixel_size_y_um"] == 50.0
+        assert block["elements"]["tables"] == ["scan_a_z0"]
+
+    def test_one_helper_reads_both_shapes(self, two_scan_store, resampled_store):
+        several = list_datasets(two_scan_store)
+        one = list_datasets(resampled_store)
+        assert list(several) == ["scan_a", "scan_b"]
+        assert list(one) == ["scan_a"]
+        assert several["scan_a"]["pixel_size_x_um"] == one["scan_a"]["pixel_size_x_um"]
+        assert several["scan_a"]["elements"] == one["scan_a"]["elements"]
+
+    def test_each_table_names_its_own_shapes(self, two_scan_store):
+        tables = spatialdata.read_zarr(two_scan_store).tables
+        for dataset_id in ("scan_a", "scan_b"):
+            table = tables[f"{dataset_id}_z0"]
+            assert table.uns["spatialdata_attrs"]["region"] == f"{dataset_id}_z0_pixels"
+
+    def test_a_failed_input_returns_false(self, tmp_path):
+        result = convert_msi(
+            input_path=[_FIXTURE, tmp_path / "absent.imzML"],
+            output_path=tmp_path / "out.zarr",
+            format_type="spatialdata",
+            dataset_id=["scan_a", "scan_b"],
+            resampling_config={},
+        )
+        assert result is False

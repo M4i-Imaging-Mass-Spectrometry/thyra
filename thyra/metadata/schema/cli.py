@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import click
 
+from ...datasets import list_datasets
 from ...utils.output_files import make_parent_folder, output_file_problem
 from ...utils.store_lifecycle import is_incomplete_store_name
 from ...utils.windows_paths import prepare_zarr_read_path
@@ -247,6 +248,44 @@ def _store_var_issues(path: Path) -> Dict[str, List[ValidationIssue]]:
         raise click.ClickException(str(exc)) from exc
 
 
+def _holds_several_datasets(path: Path) -> bool:
+    """Whether ``path`` is a store of more than one dataset (never for JSON)."""
+    if path.is_file():
+        return False
+    try:
+        return len(list_datasets(path)) > 1
+    except ValueError:
+        return False
+
+
+def _check_table_options(
+    path: Path,
+    documents: Dict[str, Dict[str, Any]],
+    table: Optional[str],
+    merge_path: Optional[Path],
+) -> None:
+    """Refuse a ``--table`` or ``--merge`` that cannot be applied as asked.
+
+    ``--merge`` lays one document over a table's metadata, so on a store of
+    several datasets it must say which table.
+    """
+    if table is not None and path.is_file():
+        raise click.BadParameter(
+            "applies to a store, not to a metadata JSON document.",
+            param_hint="'--table'",
+        )
+    if table is not None and table not in documents:
+        raise click.ClickException(
+            f"Table {table!r} not found; available: " + ", ".join(sorted(documents))
+        )
+    if merge_path is not None and table is None and _holds_several_datasets(path):
+        raise click.ClickException(
+            "The store holds several datasets, and --merge would overlay one "
+            "document on every table; pick one with --table. Available: "
+            + ", ".join(sorted(documents))
+        )
+
+
 def _echo_issues(label: str, issues: List[ValidationIssue], err: bool = False) -> None:
     """Print one document's findings in a stable, greppable layout.
 
@@ -268,23 +307,38 @@ def _echo_issues(label: str, issues: List[ValidationIssue], err: bool = False) -
     help="JSON file overlaid onto the metadata before validation.",
 )
 @click.option(
+    "--table",
+    default=None,
+    help="Validate only this table (needed with --merge on a store of "
+    "several datasets).",
+)
+@click.option(
     "--json",
     "as_json",
     is_flag=True,
     help="Emit a machine-readable report on stdout instead of text.",
 )
-def validate_command(path: Path, merge_path: Optional[Path], as_json: bool) -> None:
+def validate_command(
+    path: Path, merge_path: Optional[Path], table: Optional[str], as_json: bool
+) -> None:
     """Validate MSI metadata against the Thyra metadata schema.
 
     PATH is a converted SpatialData .zarr store or a metadata JSON
     document. For a store, the var column contract is checked too
     ('mz' present, numeric, finite, strictly increasing). Exit status
     is 0 when every document conforms (warnings allowed), 1 otherwise,
-    so it can gate CI.
+    so it can gate CI. A store of several datasets is validated table by
+    table; --merge there needs --table, so that one document is not laid
+    over every dataset.
     """
     path = _resolve_store_path(path)
-    documents = _apply_merge(_load_documents(path), merge_path)
+    documents = _load_documents(path)
+    _check_table_options(path, documents, table, merge_path)
     var_issues = _store_var_issues(path)
+    if table is not None:
+        documents = {label: doc for label, doc in documents.items() if label == table}
+        var_issues = {k: v for k, v in var_issues.items() if k == table}
+    documents = _apply_merge(documents, merge_path)
 
     report: Dict[str, Any] = {}
     failed = False

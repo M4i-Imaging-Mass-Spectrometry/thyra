@@ -7,11 +7,19 @@ import io
 import re
 from pathlib import Path
 
+import anndata as ad
 import numpy as np
 import pytest
+import zarr
 from PIL import Image
 
-from tests.fixtures.hand_built_store import L_SHAPE, MZ, make_table, write_store
+from tests.fixtures.hand_built_store import (
+    L_SHAPE,
+    MZ,
+    make_table,
+    write_store,
+    write_two_dataset_store,
+)
 from thyra.quicklook.report import (
     _as_photo,
     _tic_raster,
@@ -420,3 +428,95 @@ class TestTheReport:
 
         assert "<h2>ds_z0</h2>" in page and "<h2>ds_z1</h2>" in page
         assert page.count("<h3>Mean spectrum</h3>") == 2
+
+
+class TestReportOnSeveralDatasets:
+    @pytest.fixture
+    def page(self, tmp_path):
+        return build_report(open_store(write_two_dataset_store(tmp_path / "t.zarr")))
+
+    def test_each_dataset_has_a_heading_in_conversion_order(self, page):
+        headings = re.findall(r"<h2>([^<]*)</h2>", page)
+
+        assert headings == ["pos", "neg", "Tables"]
+
+    def test_the_sections_sit_under_their_dataset_at_the_next_level(self, page):
+        first, second = page.index("<h2>pos</h2>"), page.index("<h2>neg</h2>")
+
+        assert page.index("<h3>TIC image</h3>") > first
+        assert page.count("<h3>TIC image</h3>") == 2
+        assert page.index("<h3>Mean spectrum</h3>") < second
+        assert "<h2>pos_z0</h2>" not in page
+
+    def test_only_a_pixel_that_is_not_square_gets_a_note(self, page):
+        notes = re.findall(r'<p class="note">Each pixel is ([^<]*)</p>', page)
+
+        assert len(notes) == 1
+        assert notes[0].startswith("70 x 150")
+        assert page.index(notes[0]) > page.index("<h2>neg</h2>")
+
+    def test_the_page_states_no_one_pixel_size_when_the_datasets_differ(self, page):
+        first_paragraph = page.split("</p>")[0]
+
+        assert "Each pixel is" not in first_paragraph
+
+    def test_each_tic_image_is_drawn_with_its_own_pixel_shape(self, page):
+        pos, neg = [
+            image.size for image in _embedded_images(page) if max(image.size) >= 480
+        ]
+
+        assert neg[1] / neg[0] > 1.5 * (pos[1] / pos[0])
+
+    def test_the_table_list_gains_a_dataset_column(self, page):
+        assert "<th>Dataset</th>" in page
+        rows = re.findall(r"<tr><th>(\w+_z0)</th><td>(\w+)</td>", page)
+
+        assert rows == [("neg_z0", "neg"), ("pos_z0", "pos")]
+
+    def test_a_dataset_of_several_slices_gets_a_heading_per_table(self, tmp_path):
+        datasets = {
+            "d": {"pixel": (50.0, 50.0), "mz": MZ},
+        }
+        path = write_two_dataset_store(tmp_path / "a.zarr", datasets)
+        root = zarr.open_group(str(path), mode="r+")
+        ad.io.write_elem(root["tables"], "d_z1", make_table())
+        blocks = root.attrs["msi_datasets"]
+        blocks["d"]["elements"]["tables"].append("d_z1")
+        blocks["e"] = {
+            "pixel_size_x_um": 50.0,
+            "pixel_size_y_um": 50.0,
+            "elements": {"images": [], "shapes": [], "tables": ["e_z0"]},
+        }
+        ad.io.write_elem(root["tables"], "e_z0", make_table())
+        root.attrs["msi_datasets"] = blocks
+
+        page = build_report(open_store(path))
+
+        assert re.findall(r"<h2>([^<]*)</h2>", page) == ["d", "e", "Tables"]
+        assert "<h3>d_z0</h3>" in page and "<h3>d_z1</h3>" in page
+        assert "<h3>e_z0</h3>" not in page
+        assert "<h4>Mean spectrum</h4>" in page
+
+
+class TestReportOnOneDataset:
+    def test_naming_the_dataset_changes_nothing_on_the_page(self, tmp_path):
+        tables = {"ds_z0": make_table(), "ds_z1": make_table()}
+        plain = write_store(tmp_path / "plain" / "a.zarr", tables)
+        named = write_store(
+            tmp_path / "named" / "a.zarr",
+            tables,
+            attrs={
+                "msi_dataset_info": {"dataset_id": "ds"},
+                "pixel_size_x_um": 70.0,
+                "pixel_size_y_um": 150.0,
+            },
+        )
+        stated = write_store(
+            tmp_path / "stated" / "a.zarr",
+            tables,
+            attrs={"pixel_size_x_um": 70.0, "pixel_size_y_um": 150.0},
+        )
+
+        assert build_report(open_store(named)) == build_report(open_store(stated))
+        assert "Dataset" not in build_report(open_store(named))
+        assert "<h2>ds_z0</h2>" in build_report(open_store(plain))

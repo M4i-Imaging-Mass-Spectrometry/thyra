@@ -67,6 +67,63 @@ A converted dataset contains the following elements:
 
 ---
 
+## Several datasets in one store
+
+One call can convert several inputs of one experiment into one store. The
+scan filters or polarities of one acquisition, written as one file each,
+are the usual case:
+
+```bash
+thyra pos.imzML neg.imzML brain.zarr --dataset-id pos --dataset-id neg
+```
+
+```python
+from thyra import convert_msi
+
+convert_msi(["pos.imzML", "neg.imzML"], "brain.zarr", dataset_id=["pos", "neg"])
+```
+
+Each input is one **dataset**, named by its dataset id. A dataset is stored
+exactly as a store of its own would hold it: the same element names, the
+same tables, the same transformations.
+
+- All datasets share the `"global"` coordinate system. Each is placed as its
+  own file says. Nothing is resampled: every dataset keeps its raster, its
+  pixel size and its mass axis. Two rasters over one field need not share a
+  pixel grid; join them on `obs["spatial_x"]` and `obs["spatial_y"]`, which
+  are micrometres.
+- Each dataset also has a coordinate system named after its id.
+  `sdata.filter_by_coordinate_system("neg")` returns that dataset alone.
+- The root attributes hold one block per dataset, under `msi_datasets`, in
+  the order of the inputs. A block is what a one-input store keeps flat at
+  the root (see [Global metadata](#global-metadata)), plus `elements`: the
+  names of that dataset's images, shapes and tables. The flat keys are
+  absent, so code that expects one pixel size for the store fails where it
+  can be seen.
+
+```python
+import thyra
+
+for dataset_id, block in thyra.list_datasets("brain.zarr").items():
+    print(dataset_id, block["pixel_size_x_um"], block["elements"]["tables"])
+```
+
+`thyra.list_datasets` reads both kinds of store. Without Thyra the rule is
+one line:
+
+```python
+block = attrs["msi_datasets"][dataset_id] if "msi_datasets" in attrs else attrs
+```
+
+A recipe on this page that takes the first table gives one dataset's answer
+in such a store. Take the tables of a dataset from its `elements`.
+
+A store converted from one input does not change. An input aligned to a
+FlexImaging optical image is refused beside another one. See
+[design decision D93](design-decisions.md#d93-a-store-can-hold-several-datasets-each-stored-as-its-one-input-store-has-it).
+
+---
+
 ## TIC Images
 
 The TIC (Total Ion Current) image shows the sum of all intensities per pixel.
@@ -1252,7 +1309,9 @@ needs `spatial_z` to pick the slice.
 
 ### Global metadata
 
-Stored in `sdata.attrs`:
+Stored in `sdata.attrs`. A store with several datasets keeps these keys per
+dataset, under `sdata.attrs["msi_datasets"]`: see
+[Several datasets in one store](#several-datasets-in-one-store).
 
 ```python
 if "pixel_size_x_um" in sdata.attrs:

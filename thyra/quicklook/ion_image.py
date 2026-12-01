@@ -19,7 +19,7 @@ from typing import List, Optional
 import numpy as np
 from numpy.typing import NDArray
 
-from .store import MsiTable, Positions, QuicklookError
+from .store import MsiTable, MzNotOnAxis, Positions, QuicklookError
 
 #: Half-width of the default window, in parts per million of the m/z value.
 DEFAULT_PPM = 10.0
@@ -77,28 +77,31 @@ def select_bins(mz: NDArray[np.float64], target: float, ppm: float) -> MzWindow:
         The window. It holds at least one bin.
 
     Raises:
-        QuicklookError: If the window lies outside the mass axis, or inside
-            it with no bin in it. The second names the nearest bin and the
+        MzNotOnAxis: If the axis is empty, the window lies outside it, or
+            lies inside it with no bin in it. The last names the nearest bin and the
             ``--ppm`` that would reach it.
     """
     if mz.size == 0:
-        raise QuicklookError("The table has no m/z bins.")
+        raise MzNotOnAxis("The table has no m/z bins.", "It has no m/z bins.")
     low, high = _edges(target, ppm)
     if high < mz[0] or low > mz[-1]:
-        raise QuicklookError(
+        raise MzNotOnAxis(
             f"m/z {target:.4f} is outside the mass axis of this store, which "
-            f"runs from {mz[0]:.4f} to {mz[-1]:.4f}."
+            f"runs from {mz[0]:.4f} to {mz[-1]:.4f}.",
+            f"m/z {target:.4f} is outside its mass axis, which "
+            f"runs from {mz[0]:.4f} to {mz[-1]:.4f}.",
         )
     first = int(np.searchsorted(mz, low, side="left"))
     stop = int(np.searchsorted(mz, high, side="right"))
     if first == stop:
         neighbours = mz[max(first - 1, 0) : first + 1]
         nearest = float(neighbours[np.argmin(np.abs(neighbours - target))])
-        raise QuicklookError(
+        reason = (
             f"No m/z bin lies within {ppm:g} ppm of {target:.4f}. The nearest "
             f"bin is at {nearest:.4f}; --ppm {_ppm_that_reaches(target, nearest)} "
             "would reach it."
         )
+        raise MzNotOnAxis(reason, reason)
     return MzWindow(target, ppm, first, stop, float(mz[first]), float(mz[stop - 1]))
 
 

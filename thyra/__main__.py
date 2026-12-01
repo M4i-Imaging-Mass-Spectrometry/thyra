@@ -34,7 +34,7 @@ import re  # noqa: E402
 import warnings  # noqa: E402
 from math import isfinite  # noqa: E402
 from pathlib import Path  # noqa: E402
-from typing import Any, Dict, List, Literal, Optional, Tuple, Union  # noqa: E402
+from typing import Any, Dict, List, Literal, Optional, Tuple, Union, cast  # noqa: E402
 
 import click  # noqa: E402
 
@@ -89,6 +89,9 @@ def _is_usable_number(value: float) -> bool:
     return isfinite(value) and value > 0
 
 
+#: The dataset id of a conversion of one input that names none.
+DEFAULT_DATASET_ID = "msi_dataset"
+
 #: The two spellings ``--pixel-size`` takes, as every refusal shows them.
 PIXEL_SIZE_FORMS = (
     "Give one number for both axes (--pixel-size 40), or x and y joined "
@@ -122,6 +125,79 @@ class PixelSizeParam(click.ParamType):
         except ValueError:
             pass
         self.fail(f"{value!r} is not a pixel size. {PIXEL_SIZE_FORMS}", param, ctx)
+
+
+def _dataset_ids_for(dataset_id: Tuple[str, ...], n_inputs: int) -> List[str]:
+    """The dataset id of each input, from the ``--dataset-id`` options given.
+
+    One input keeps the default id when none is given, and one id given
+    for it is checked where it always was, by ``_validate_basic_params``.
+    Several inputs have no default: nothing but its id names a dataset in
+    the store, so each input needs one, in the order of the inputs. The
+    rule and its wording are :func:`thyra.convert.dataset_ids_problem`,
+    which ``convert_msi`` applies too.
+    """
+    if n_inputs == 1 and len(dataset_id) <= 1:
+        return list(dataset_id) or [DEFAULT_DATASET_ID]
+    from thyra.convert import dataset_ids_problem
+
+    problem = dataset_ids_problem(list(dataset_id), n_inputs)
+    if problem is not None:
+        if len(dataset_id) != n_inputs:
+            problem += " Give --dataset-id once for each input."
+        raise click.BadParameter(problem, param_hint="'--dataset-id'")
+    return list(dataset_id)
+
+
+#: What click made of INPUT and of OUTPUT when each was one argument: a
+#: path that exists and can be read, and a path.
+_EXISTING_PATH = click.Path(exists=True, path_type=Path)
+_ANY_PATH = click.Path(path_type=Path)
+
+
+def _positional_paths(
+    input: Tuple[str, ...], output: Optional[str]
+) -> Tuple[List[Path], Path]:
+    """The inputs and the output, refused as they were with one INPUT.
+
+    ``INPUT... OUTPUT`` gives the last path to OUTPUT, so one path alone
+    lands there and INPUT is empty. click would then call the input the
+    user did name missing. Both arguments are therefore optional to click
+    and checked here, in the order and the words of the two-argument
+    command: no path is a missing INPUT, a path that does not exist is an
+    invalid INPUT, and one path alone lacks its OUTPUT.
+
+    The arguments arrive as the strings that were typed. An empty string
+    made into a ``Path`` is the current folder, which exists: checked as a
+    path it would pass, and a current folder that is itself a readable
+    input would be converted though nobody named it.
+    """
+    ctx = click.get_current_context(silent=True)
+    if output is None:
+        raise click.UsageError("Missing argument 'INPUT'.", ctx=ctx)
+    inputs: List[Path] = []
+    for raw in list(input) or [output]:
+        try:
+            inputs.append(cast(Path, _EXISTING_PATH.convert(raw, None, ctx)))
+        except click.BadParameter as exc:
+            raise click.BadParameter(
+                exc.message, ctx=ctx, param_hint="'INPUT'"
+            ) from None
+    if not input:
+        raise click.UsageError("Missing argument 'OUTPUT'.", ctx=ctx)
+    return inputs, cast(Path, _ANY_PATH.convert(output, None, ctx))
+
+
+def _checked_dataset_ids(
+    n_inputs: int,
+    dataset_id: Tuple[str, ...],
+    pixel_size: Optional[Union[float, Tuple[float, float]]],
+) -> List[str]:
+    """The dataset id of each input, with the pixel size and the ids checked."""
+    dataset_ids = _dataset_ids_for(dataset_id, n_inputs)
+    for each_id in dataset_ids:
+        _validate_basic_params(pixel_size, each_id)
+    return dataset_ids
 
 
 def _validate_basic_params(
@@ -364,6 +440,13 @@ def _display_calibration_info(input: Path, use_recalibrated: bool) -> None:
     click.echo("=" * 60 + "\n")
 
 
+def _display_calibration_of_each(inputs: List[Path], use_recalibrated: bool) -> None:
+    """Show the calibration states of every input that is a Bruker ``.d``."""
+    for path in inputs:
+        if path.is_dir() and path.suffix.lower() == ".d":
+            _display_calibration_info(path, use_recalibrated)
+
+
 def _applied_calibration_line(
     states: List[Dict[str, Any]],
     applied: Optional[Dict[str, Any]],
@@ -441,6 +524,72 @@ def _select_bruker_dataset(input_path: Path) -> Path:
     selected: Path = d_folders[choice - 1]
     click.echo(f"  -> {selected.name}\n")
     return selected
+
+
+def _detected_sources(inputs: List[Path]) -> List[Tuple[str, bool]]:
+    """What each input is: its detected format, and whether it holds a TSF file.
+
+    A format that cannot be detected is ``""``: the failure is left to the
+    conversion, which reports it with the guidance the registry writes for
+    each format. A timsTOF ``.d`` holding a TSF file has no ion mobility,
+    so the TDF-only options are named as ignored on it (issue #517).
+    """
+    from thyra.core.registry import detect_format
+
+    sources = []
+    for path in inputs:
+        try:
+            detected_format = detect_format(path)
+        except Exception:
+            detected_format = ""
+        sources.append((detected_format, is_bruker_tsf(detected_format, path)))
+    return sources
+
+
+#: The reader option each of these command-line parameters sets.
+_READER_OPTION_PARAMETERS = {
+    "use_recalibrated_state": "use_recalibrated",
+    "intensity_threshold": "intensity_threshold",
+    "spectrum_type": "spectrum_type",
+    "tdf_spectrum": "tdf_spectrum",
+    "use_centroid": "waters_spectrum",
+    "lock_mass": "waters_lock_mass",
+}
+
+
+def _options_that_reach(
+    reader_options: Dict[str, Any],
+    kinds: List[Tuple[str, bool]],
+    ctx: Optional[click.Context],
+) -> Dict[str, Any]:
+    """The reader options to hand to ``convert_msi`` for these sources.
+
+    For one kind of source: the options that reach it. The ones that do
+    not were named already, with the flag's own spelling, and
+    ``convert_msi`` would name them again. ``use_recalibrated_state`` is
+    always set, so without this an imzML run with no vendor flag got a
+    line about one (issue #519).
+
+    For several kinds: an option that reaches every one of them, and an
+    option the user typed that reaches at least one. ``convert_msi`` then
+    names a typed option for each input it does not reach, and says
+    nothing about one that was only ever a default.
+
+    A source whose format could not be detected keeps every option: the
+    conversion reports that failure itself.
+    """
+    if not all(detected_format for detected_format, _ in kinds):
+        return reader_options
+    kept = {}
+    for key, value in reader_options.items():
+        reaches = [
+            reader_option_reaches(key, detected_format, tsf)
+            for detected_format, tsf in kinds
+        ]
+        typed = _given_on_the_command_line(ctx, _READER_OPTION_PARAMETERS.get(key, key))
+        if all(reaches) or (typed and any(reaches)):
+            kept[key] = value
+    return kept
 
 
 def _build_resampling_config(
@@ -787,7 +936,9 @@ def _quarantine_partial_output(output: Path) -> None:
     quarantine_partial_output(output)
 
 
-def _handle_post_conversion(success: bool, output: Path) -> bool:
+def _handle_post_conversion(
+    success: bool, output: Path, several_inputs: bool = False
+) -> bool:
     """Report the conversion result, quarantining a partial store on failure.
 
     Returns whether the run succeeded. There are no fallible post-conversion
@@ -795,13 +946,21 @@ def _handle_post_conversion(success: bool, output: Path) -> bool:
     process exit status off the return value rather than off ``convert_msi``'s
     bool, so the next step added here has to report its failure instead of
     dropping it on the floor the way ``--optimize-chunks`` did.
+
+    After a failed run with several inputs nothing at the output name is
+    moved. Such a run writes only inside its work folder until the final
+    rename, so what sits at the output name is not its partial store: it
+    appeared during the run, written by something else, and may be a
+    finished store. ``convert_msi`` leaves it alone for that reason, and
+    moving it here would undo that.
     """
     if success:
         logger.info(f"Conversion completed successfully. Output stored at {output}")
         return True
 
     logger.error("Conversion failed.")
-    _quarantine_partial_output(output)
+    if not several_inputs:
+        _quarantine_partial_output(output)
     return False
 
 
@@ -932,8 +1091,10 @@ class GroupedCommand(click.Command):
 
 @click.command(cls=GroupedCommand)
 @click.version_option(version=__version__, prog_name="thyra")
-@click.argument("input", type=click.Path(exists=True, path_type=Path))
-@click.argument("output", type=click.Path(path_type=Path))
+# Both taken as typed and checked by _positional_paths, which says why
+# click does not.
+@click.argument("input", nargs=-1, required=False, metavar="INPUT...", type=str)
+@click.argument("output", required=False, metavar="OUTPUT", type=str)
 # -- Conversion --
 @click.option(
     "--format",
@@ -1255,8 +1416,11 @@ class GroupedCommand(click.Command):
 # -- Other --
 @click.option(
     "--dataset-id",
-    default="msi_dataset",
-    help="Dataset identifier (default: msi_dataset)",
+    multiple=True,
+    help=(
+        "Dataset identifier (default: msi_dataset). With several inputs, "
+        "give it once for each input, in the same order"
+    ),
 )
 @click.option(
     "--sample-id",
@@ -1285,10 +1449,10 @@ class GroupedCommand(click.Command):
     ),
 )
 def main(
-    input: Path,
-    output: Path,
+    input: Tuple[str, ...],
+    output: Optional[str],
     format: str,
-    dataset_id: str,
+    dataset_id: Tuple[str, ...],
     sample_id: Optional[str],
     pixel_size: Optional[Union[float, Tuple[float, float]]],
     handle_3d: bool,
@@ -1327,7 +1491,10 @@ def main(
 ):
     """Convert MSI data to SpatialData format.
 
-    INPUT: Path to input MSI file or directory
+    INPUT: Path to input MSI file or directory. Several inputs of one
+    experiment go into one store, one dataset each: name them all before
+    OUTPUT and give --dataset-id once for each.
+
     OUTPUT: Path for output file
 
     Subcommands (each has its own --help): 'thyra metadata INPUT'
@@ -1338,7 +1505,8 @@ def main(
     'thyra report STORE' writes an HTML overview of one.
     """
     # Validate all parameters
-    _validate_basic_params(pixel_size, dataset_id)
+    inputs, output_path = _positional_paths(input, output)
+    dataset_ids = _checked_dataset_ids(len(inputs), dataset_id, pixel_size)
     _validate_resampling_params(
         resample_bins,
         resample_min_mz,
@@ -1376,9 +1544,10 @@ def main(
     )
     _validate_positive_float(z_spacing, "z_spacing", "Z spacing")
     _validate_mobility_grid_params(mobility_bins, mobility_min, mobility_max)
-    _validate_input_path(input)
-    _validate_output_path(output)
-    _validate_log_file(log_file, output)
+    for each_input in inputs:
+        _validate_input_path(each_input)
+    _validate_output_path(output_path)
+    _validate_log_file(log_file, output_path)
 
     # Configure logging. The log file's folder is created here, as the
     # store's is, rather than ending the run in a traceback (issue #525).
@@ -1398,29 +1567,24 @@ def main(
         )
 
     # If input folder has multiple .d datasets, let the user choose
-    input = _select_bruker_dataset(input)
+    inputs = [_select_bruker_dataset(each_input) for each_input in inputs]
 
     from thyra.convert import convert_msi
-    from thyra.core.registry import detect_format
 
     # Before any work: say which of the given options this source ignores.
-    # Detection failures are left to the conversion, which reports them
-    # with the guidance the registry writes for each format.
-    try:
-        detected_format = detect_format(input)
-    except Exception:
-        detected_format = ""
-    # A timsTOF .d holding a TSF file has no ion mobility: the TDF-only
-    # options are named as ignored on it (issue #517).
-    tsf = is_bruker_tsf(detected_format, input)
-    if detected_format:
+    # Inputs of one kind are one source to this. Inputs of several kinds
+    # get no line here: an option one of them ignores may reach another,
+    # and convert_msi names it for each input it does not reach.
+    sources = _detected_sources(inputs)
+    kinds = list(dict.fromkeys(sources))
+    if len(kinds) == 1 and kinds[0][0]:
         _warn_ignored_flags(
             click.get_current_context(silent=True),
-            detected_format,
+            kinds[0][0],
             mobility_grid,
-            tsf=tsf,
+            tsf=kinds[0][1],
         )
-    if tsf:
+    if all(tsf for _, tsf in sources):
         # Named as ignored just above; dropped so the converter does not
         # say it a second time.
         mobility_grid = False
@@ -1430,8 +1594,8 @@ def main(
     )
 
     # Display calibration info if requested (Bruker datasets only)
-    if interactive_calibration and input.is_dir() and input.suffix.lower() == ".d":
-        _display_calibration_info(input, use_recalibrated)
+    if interactive_calibration:
+        _display_calibration_of_each(inputs, use_recalibrated)
 
     # Build resampling config if enabled
     resampling_config = plan_config or (
@@ -1463,12 +1627,9 @@ def main(
     # named above, with the flag's own spelling, and convert_msi would name
     # them again. use_recalibrated_state is always set, so without this an
     # imzML run with no vendor flag got a line about one (issue #519).
-    if detected_format:
-        reader_options = {
-            key: value
-            for key, value in reader_options.items()
-            if reader_option_reaches(key, detected_format, tsf)
-        }
+    reader_options = _options_that_reach(
+        reader_options, kinds, click.get_current_context(silent=True)
+    )
 
     msms_table_option: Dict[str, Any] = (
         {} if msms_table is None else {"msms_table": msms_table}
@@ -1481,10 +1642,11 @@ def main(
     # docs/cli.md describes (issue #245).
     try:
         success = convert_msi(
-            str(input),
-            str(output),
+            # One input goes in as it always did; several, as a list.
+            str(inputs[0]) if len(inputs) == 1 else [str(path) for path in inputs],
+            str(output_path),
             format_type=format,
-            dataset_id=dataset_id,
+            dataset_id=dataset_ids[0] if len(inputs) == 1 else dataset_ids,
             pixel_size_um=pixel_size,
             handle_3d=handle_3d,
             z_spacing_um=z_spacing,
@@ -1509,7 +1671,7 @@ def main(
         logger.error("Interrupted.")
         success = False
 
-    ok = _handle_post_conversion(success, output)
+    ok = _handle_post_conversion(success, output_path, len(inputs) > 1)
 
     # Surface failure to the shell: without this a script or CI wrapper
     # calling `thyra` sees success even though nothing usable was written.

@@ -9,9 +9,11 @@ import zarr
 from tests.fixtures.hand_built_store import (
     L_SHAPE,
     MZ,
+    TWO_DATASETS,
     dense_matrix,
     make_table,
     write_store,
+    write_two_dataset_store,
 )
 from thyra.quicklook import store as store_module
 from thyra.quicklook.store import (
@@ -254,3 +256,81 @@ def test_the_store_name_drops_the_zarr_ending(tmp_path):
     path = write_store(tmp_path / "Brain 1.ZARR", {"t": make_table()})
 
     assert open_store(path).name == "Brain 1"
+
+
+class TestSeveralDatasets:
+    def test_the_datasets_come_in_conversion_order(self, tmp_path):
+        opened = open_store(write_two_dataset_store(tmp_path / "s.zarr"))
+
+        assert list(opened.datasets) == ["pos", "neg"]
+
+    def test_a_table_belongs_to_the_dataset_that_lists_it(self, tmp_path):
+        opened = open_store(write_two_dataset_store(tmp_path / "s.zarr"))
+
+        assert opened.dataset_of("neg_z0") == "neg"
+        assert opened.dataset_of("pos_z0") == "pos"
+        assert opened.dataset_of("nobody_z0") is None
+
+    def test_each_table_has_the_pixel_size_of_its_dataset(self, tmp_path):
+        opened = open_store(write_two_dataset_store(tmp_path / "s.zarr"))
+
+        assert opened.pixel_size("pos_z0") == (50.0, 50.0)
+        assert opened.pixel_size("neg_z0") == (70.0, 150.0)
+        assert opened.pixel_size("nobody_z0") is None
+
+    def test_the_whole_store_has_a_size_only_when_the_datasets_agree(self, tmp_path):
+        differ = open_store(write_two_dataset_store(tmp_path / "a.zarr"))
+        same = {
+            name: {**spec, "pixel": (50.0, 50.0)} for name, spec in TWO_DATASETS.items()
+        }
+        agree = open_store(write_two_dataset_store(tmp_path / "b.zarr", same))
+
+        assert differ.pixel_size() is None
+        assert agree.pixel_size() == (50.0, 50.0)
+
+    def test_a_dataset_with_no_usable_size_is_not_agreed_with(self, tmp_path):
+        path = write_two_dataset_store(tmp_path / "s.zarr")
+        root = zarr.open_group(str(path), mode="r+")
+        blocks = root.attrs["msi_datasets"]
+        blocks["pos"]["pixel_size_x_um"] = -1.0
+        blocks["neg"]["pixel_size_x_um"] = -1.0
+        root.attrs["msi_datasets"] = blocks
+
+        assert open_store(path).pixel_size() is None
+
+    def test_optical_records_are_merged_over_every_dataset(self, tmp_path):
+        path = write_two_dataset_store(tmp_path / "s.zarr")
+        root = zarr.open_group(str(path), mode="r+")
+        blocks = root.attrs["msi_datasets"]
+        blocks["pos"]["optical_images"] = {"elements": {"a": {"source_file": "a.tif"}}}
+        blocks["neg"]["optical_images"] = {"elements": {"b": {"source_file": "b.tif"}}}
+        blocks["neg"]["pixel_size_x_um"] = 1.0
+        root.attrs["msi_datasets"] = blocks
+
+        assert set(open_store(path).optical_records()) == {"a", "b"}
+
+
+class TestOneDatasetStore:
+    def test_the_flat_root_keys_are_read_whatever_the_table(self, tmp_path):
+        attrs = {
+            "pixel_size_x_um": 20.0,
+            "pixel_size_y_um": 30.0,
+            "msi_dataset_info": {"dataset_id": "msi_dataset"},
+            "optical_images": {"elements": {"o": {"source_file": "o.tif"}}},
+        }
+        path = write_store(tmp_path / "s.zarr", {"t": make_table()}, attrs=attrs)
+        opened = open_store(path)
+
+        assert list(opened.datasets) == ["msi_dataset"]
+        assert opened.pixel_size("anything") == (20.0, 30.0)
+        assert opened.pixel_size() == (20.0, 30.0)
+        assert set(opened.optical_records()) == {"o"}
+
+    def test_a_root_that_names_no_dataset_has_none(self, tmp_path):
+        path = write_store(tmp_path / "s.zarr", {"t": make_table()})
+
+        opened = open_store(path)
+
+        assert opened.datasets == {}
+        assert opened.dataset_of("t") is None
+        assert opened.optical_records() == {}

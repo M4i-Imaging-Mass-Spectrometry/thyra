@@ -22,17 +22,26 @@ promises of any failed run; :func:`quarantine_partial_output` does the
 same for anything at the output path itself. Together with ``convert()``
 catching ``KeyboardInterrupt``, they make the only thing at the output
 path either a complete store or nothing (issues #245, #293).
+
+**Several inputs, one store.** A list of inputs is converted in one call
+into one store that holds one dataset per input (issue #571). Each input
+goes through the one-input conversion above, into a store of its own
+inside a work folder under the same temporary name; the element folders
+are then moved into one store, which is renamed onto the output path
+last. The promise does not change: all of the inputs, or nothing.
 """
 
+import errno
 import logging
 import numbers
+import shutil
 import traceback
 import warnings
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from math import isfinite
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Tuple, Union
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union
 from uuid import uuid4
 
 import numpy as np
@@ -41,6 +50,7 @@ from .core.base_converter import (
     FAILURE_ERROR,
     FAILURE_INTERRUPTED,
     FAILURE_REFUSED,
+    LATE_INTERRUPTS,
     BaseMSIConverter,
     PixelSizeSource,
     is_usable_pitch,
@@ -65,7 +75,12 @@ from .reader_options import (
 )
 from .resampling.plan import MassAxisPlan
 from .resampling.types import ResamplingConfig
-from .utils.store_lifecycle import quarantine_partial_store
+from .utils.store_lifecycle import (
+    incomplete_store_path,
+    partial_stores_left_in_place,
+    quarantine_partial_store,
+    retry_on_os_error,
+)
 from .utils.windows_paths import prepare_zarr_output_path
 
 logger = logging.getLogger(__name__)
@@ -1244,11 +1259,471 @@ def _run_conversion(
             quarantine_partial_output(output_path)
 
 
+def _refuse(reason: str) -> bool:
+    """Log and note a refusal; ``False``, for the caller to return."""
+    logger.error("%s", reason)
+    _note_failure(reason)
+    return False
+
+
+def _counted(n: int, noun: str) -> str:
+    """``1 input``, ``3 inputs``."""
+    return f"{n} {noun}" if n == 1 else f"{n} {noun}s"
+
+
+def dataset_ids_problem(dataset_ids: Any, n_inputs: int) -> Optional[str]:
+    """Why these ids cannot name the inputs of one call, or ``None``.
+
+    A call with several inputs writes one dataset per input into one
+    store, and nothing but its id names a dataset there. So there is no
+    default: one id per input, in the order of the inputs, each legal by
+    itself (:func:`dataset_id_problem`) and no two the same. Two that
+    differ only in upper and lower case count as the same, because every
+    element is a folder named after its id and a store may be copied to a
+    file system that does not tell such names apart (issue #571).
+
+    Shared with the CLI, so both routes refuse the same ids in the same
+    words.
+    """
+    needed = (
+        f"{_counted(n_inputs, 'input')} "
+        f"{'needs' if n_inputs == 1 else 'need'} "
+        f"{_counted(n_inputs, 'dataset id')}, one for each input and in the "
+        "same order"
+    )
+    if isinstance(dataset_ids, str):
+        return f"{needed}; got one."
+    if not isinstance(dataset_ids, (list, tuple)):
+        return f"{needed}, as a list; got {type(dataset_ids).__name__}."
+    if len(dataset_ids) != n_inputs:
+        return f"{needed}; got {len(dataset_ids)}."
+    seen: Dict[str, str] = {}
+    for dataset_id in dataset_ids:
+        problem = dataset_id_problem(dataset_id)
+        if problem is not None:
+            return problem
+        if n_inputs > 1 and dataset_id == _SHARED_COORDINATE_SYSTEM:
+            return (
+                f"Dataset ID cannot be {dataset_id!r} in a store with several "
+                "datasets: every dataset is placed in the coordinate system "
+                "of that name, so it would not name this dataset alone."
+            )
+        other = seen.get(dataset_id.casefold())
+        if other is None:
+            seen[dataset_id.casefold()] = dataset_id
+            continue
+        if other == dataset_id:
+            return (
+                f"Dataset ID {dataset_id!r} is given for two inputs: every "
+                "input needs its own."
+            )
+        return (
+            f"Dataset IDs {other!r} and {dataset_id!r} differ only in upper "
+            "and lower case, which not every file system tells apart in a "
+            "folder name: every input needs an id of its own."
+        )
+    return None
+
+
+#: The coordinate system every dataset of a store is placed in. One
+#: dataset may carry it as its id (see ``_RESERVED_DATASET_IDS``); among
+#: several, the system named after an id has to hold that dataset alone.
+_SHARED_COORDINATE_SYSTEM = "global"
+
+#: What a volume's conversion always writes beside its table. The table
+#: carries the bare dataset id as its name (``handle_3d``), so these are
+#: the names another dataset id must not be.
+_VOLUME_ELEMENT_SUFFIXES = ("_tic", "_pixels")
+
+
+def _certain_name_clash(dataset_ids: Sequence[str], handle_3d: bool) -> Optional[str]:
+    """An element name two of these datasets are sure to share, or ``None``.
+
+    Only the clash the ids alone decide, so that it is refused before any
+    source is opened: under ``handle_3d`` the table of dataset ``a_tic`` is
+    named as the TIC image of dataset ``a`` is. Every other clash depends
+    on what the sources hold (which planes, which optical images) and is
+    refused when the dataset that causes it has been converted.
+    """
+    if not handle_3d:
+        return None
+    by_folded = {dataset_id.casefold(): dataset_id for dataset_id in dataset_ids}
+    for dataset_id in dataset_ids:
+        for suffix in _VOLUME_ELEMENT_SUFFIXES:
+            other = by_folded.get((dataset_id + suffix).casefold())
+            if other is not None:
+                return (
+                    f"Dataset {dataset_id!r} and dataset {other!r} would both "
+                    f"write an element named {dataset_id + suffix!r}: with "
+                    "handle_3d a table is named by the dataset id alone. "
+                    "Every element of a store needs its own name: choose "
+                    "another dataset id for one of them."
+                )
+    return None
+
+
+def _paired_inputs(
+    input_path: Sequence[Any], dataset_id: Any
+) -> Optional[List[Tuple[Any, Any]]]:
+    """Each input with its dataset id, or ``None`` once the refusal is noted.
+
+    A list of one input with one id as a string is one input, the default
+    id included. Anything else needs a list of ids as long as the inputs.
+    """
+    inputs = list(input_path)
+    if not inputs:
+        _refuse("No input was given: input_path is an empty list.")
+        return None
+    if len(inputs) == 1 and isinstance(dataset_id, str):
+        return [(inputs[0], dataset_id)]
+    problem = dataset_ids_problem(dataset_id, len(inputs))
+    if problem is not None:
+        _refuse(problem)
+        return None
+    return list(zip(inputs, dataset_id))
+
+
+@dataclass
+class _SeveralOutcome:
+    """Where a call with several inputs stands, for its cleanup.
+
+    Attributes:
+        placed: The store is at the output name; the call succeeded.
+        keep_work: The store is complete but could not be renamed, so the
+            work folder that holds it is left where it is.
+    """
+
+    placed: bool = False
+    keep_work: bool = False
+
+
+def _name_the_input(first_reason: int, label: str) -> None:
+    """Put the input's name in front of every reason its conversion noted.
+
+    One conversion's reasons do not say which input they are about, and a
+    caller with ``raise_on_failure`` gets nothing but the reasons.
+    """
+    record = _FAILURES.get()
+    if record is None:
+        return
+    if len(record.reasons) == first_reason:
+        _note_failure(_NO_REASON, FAILURE_ERROR)
+    for index in range(first_reason, len(record.reasons)):
+        record.reasons[index] = f"{label}: {record.reasons[index]}"
+
+
+def _convert_parts(
+    runs: Sequence[Path],
+    dataset_ids: Sequence[str],
+    work: Path,
+    output: Path,
+    format_type: str,
+    options: Dict[str, Any],
+) -> Optional[List[Any]]:
+    """Convert each input into a store of its own inside ``work``.
+
+    One at a time, so the call needs the memory of its largest input. Each
+    part is checked against the ones before it as soon as it exists: a
+    dataset placed in optical-image pixels and an element name used twice
+    are refused there, not after the remaining inputs have been read.
+
+    Returns:
+        The parts, or ``None`` once the failure is logged and noted with
+        the input it belongs to.
+    """
+    from .converters.spatialdata.store_assembly import part_problem, read_part
+
+    parts: List[Any] = []
+    late: List[str] = []
+    token = LATE_INTERRUPTS.set(late)
+    try:
+        for index, (run, dataset_id) in enumerate(zip(runs, dataset_ids)):
+            label = (
+                f"Input {index + 1} of {len(runs)}, {run} "
+                f"(dataset id {dataset_id!r})"
+            )
+            logger.info("%s", label)
+            record = _FAILURES.get()
+            first_reason = len(record.reasons) if record is not None else 0
+            converted = _run_conversion(
+                run, work / f"part{index}", format_type, dataset_id, **options
+            )
+            if late:
+                reason = (
+                    f"Conversion interrupted after input {index + 1} of "
+                    f"{len(runs)}. Nothing was written to {output}."
+                )
+                logger.error("%s", reason)
+                _note_failure(reason, FAILURE_INTERRUPTED)
+                return None
+            if not converted:
+                _name_the_input(first_reason, label)
+                logger.error("%s failed, so nothing was written to %s.", label, output)
+                return None
+            part = read_part(dataset_id, work / f"part{index}")
+            problem = part_problem(part, parts)
+            if problem is not None:
+                _refuse(f"{problem} Nothing was written to {output}.")
+                return None
+            parts.append(part)
+        return parts
+    finally:
+        LATE_INTERRUPTS.reset(token)
+
+
+def _place_assembled_store(
+    parts: Sequence[Any], work: Path, output: Path, outcome: _SeveralOutcome
+) -> bool:
+    """Build the one store out of the parts and rename it onto ``output``.
+
+    The rename is the last step and the commit, as it is for one input:
+    past it the call has succeeded, whatever interrupts it. A rename that
+    keeps failing fails the call and leaves the complete store in the
+    work folder, named in the error (issue #525).
+    """
+    from .converters.spatialdata.store_assembly import assemble
+
+    store = work / "store"
+    logger.info("Putting %d datasets into one store", len(parts))
+    assemble(parts, store)
+
+    def rename() -> None:
+        store.rename(output)
+        outcome.placed = True
+
+    try:
+        if output.exists():
+            raise FileExistsError(errno.EEXIST, "already exists", str(output))
+        retry_on_os_error(rename)
+    except OSError as e:
+        outcome.keep_work = True
+        reason = (
+            f"The store is complete, but it could not be renamed from {store} "
+            f"to {output} ({e.strerror or str(e) or type(e).__name__}). It is "
+            "kept under the temporary name; rename it yourself, or delete it "
+            "and convert again."
+        )
+        logger.error("%s", reason)
+        _note_failure(reason, FAILURE_ERROR)
+        return False
+    logger.info("Successfully saved %d datasets to %s", len(parts), output)
+    return True
+
+
+def _remove_work_folder(work: Path) -> None:
+    """Delete the work folder once its store has been renamed out of it.
+
+    What is left in it are the parts' empty skeletons: every element
+    folder was moved into the store. A failure to delete them is said and
+    costs nothing else, as for the write probe.
+    """
+    try:
+        retry_on_os_error(lambda: shutil.rmtree(work))
+    except OSError as e:
+        logger.warning(
+            "Left the temporary folder %s behind (%s); it holds no data and "
+            "is safe to delete.",
+            work,
+            e,
+        )
+
+
+def _set_work_folder_aside(work: Path, output: Path) -> None:
+    """Move what a failed call wrote to ``<output>.failed``, if it wrote.
+
+    The work folder is made before the first source is opened. A call
+    refused on its first input has put nothing into it, and one input
+    refused the same way leaves nothing behind: so an empty work folder is
+    removed, where moving it would leave an empty ``.failed`` folder, and
+    one more for every retry, each announced as an incomplete output.
+    """
+    try:
+        work.rmdir()
+    except OSError:
+        # Not empty, or not there: the move is a no-op for the second.
+        quarantine_partial_store(work, output)
+
+
+def _tidy_after_success(work: Path, output: Path) -> None:
+    """Remove the work folder of a call whose store is in place.
+
+    An interrupt that lands here comes too late to cost the store
+    anything (issue #500): it is said, and the call still succeeds. Let
+    through, it would replace the ``True`` the call is about to return,
+    and the CLI would move the finished store aside as a failed one.
+    """
+    try:
+        _remove_work_folder(work)
+    except KeyboardInterrupt:
+        log_interrupt_after_save(output)
+        logger.warning(
+            "Left the temporary folder %s behind; it holds no data and is "
+            "safe to delete.",
+            work,
+        )
+
+
+def _checked_runs(inputs: Sequence[Any], output: Path) -> Optional[List[Path]]:
+    """The run of every input, or ``None`` once one refusal is logged."""
+    runs: List[Path] = []
+    for path in inputs:
+        run = _checked_run(Path(path).resolve(), output)
+        if run is None:
+            return None
+        runs.append(run)
+    return runs
+
+
+def _several_arguments_ok(
+    pairs: Sequence[Tuple[Any, str]],
+    output_path: Union[str, Path],
+    format_type: str,
+    options: Dict[str, Any],
+    kwargs: Dict[str, Any],
+) -> bool:
+    """Check every argument of a call with several inputs, sources unopened."""
+    for path, dataset_id in pairs:
+        if not _validate_input_parameters(
+            path,
+            output_path,
+            format_type,
+            dataset_id,
+            options["pixel_size_um"],
+            options["z_spacing_um"],
+            options["streaming"],
+            options["sample_id"],
+            options["sample_name"],
+        ):
+            return False
+    if not (
+        _validate_handle_3d(options["handle_3d"])
+        and _validate_keywords(kwargs, options["reader_options"])
+    ):
+        return False
+    clash = _certain_name_clash(
+        [dataset_id for _, dataset_id in pairs], bool(options["handle_3d"])
+    )
+    return clash is None or _refuse(clash)
+
+
+def _run_several(
+    pairs: Sequence[Tuple[Any, str]],
+    output_path: Union[str, Path],
+    format_type: str,
+    options: Dict[str, Any],
+    kwargs: Dict[str, Any],
+) -> bool:
+    """Convert several inputs into one store: all of them, or nothing.
+
+    The arguments are all checked first, and every input's path, so a
+    refusal that needs no source costs none. Each input is then converted
+    by :func:`_run_conversion` into a part inside one work folder beside
+    the output, named as one input's temporary store is
+    (``<name>.incomplete-<id>``); the parts' elements are moved into one
+    store there, and that store is renamed onto the output name. Whatever
+    fails, the work folder is set aside as ``<name>.failed`` in one piece
+    and the reason names the input.
+
+    Args:
+        pairs: Each input with its dataset id, in order.
+        output_path: Where the one store goes.
+        format_type: The output format.
+        options: The named arguments of :func:`convert_msi` that apply to
+            every input, by parameter name.
+        kwargs: Its converter keywords.
+
+    Returns:
+        True when the store with every dataset is at the output name.
+    """
+    if not _several_arguments_ok(pairs, output_path, format_type, options, kwargs):
+        return False
+    config, ok = _checked_resampling_config(options["resampling_config"])
+    if not ok:
+        return False
+    options = {**options, "resampling_config": config, **kwargs}
+    dataset_ids = [dataset_id for _, dataset_id in pairs]
+
+    output = Path(output_path).resolve()
+    runs = _checked_runs([path for path, _ in pairs], output)
+    if runs is None:
+        return False
+    # The longest id decides the Windows path budget of the one store.
+    output = prepare_zarr_output_path(output, max(dataset_ids, key=len))
+    work = incomplete_store_path(output)
+    outcome = _SeveralOutcome()
+
+    try:
+        work.mkdir(parents=True)
+        with partial_stores_left_in_place():
+            parts = _convert_parts(
+                runs, dataset_ids, work, output, format_type, options
+            )
+        if parts is None:
+            return False
+        return _place_assembled_store(parts, work, output, outcome)
+
+    except KeyboardInterrupt:
+        if outcome.placed:
+            log_interrupt_after_save(output)
+            return True
+        reason = (
+            "Conversion interrupted while the datasets were put into one "
+            "store. Nothing usable was written."
+        )
+        logger.error(reason)
+        _note_failure(reason, FAILURE_INTERRUPTED)
+        return False
+
+    except Exception as e:
+        reason = f"Error during conversion: {str(e) or type(e).__name__}"
+        logger.error("%s", reason)
+        logger.error(f"Detailed traceback:\n{traceback.format_exc()}")
+        _note_failure(reason, FAILURE_ERROR)
+        return False
+
+    finally:
+        # After every part's reader is closed. One folder holds all that
+        # the call wrote, so one move clears it away.
+        if outcome.placed:
+            _tidy_after_success(work, output)
+        elif not outcome.keep_work:
+            _set_work_folder_aside(work, output)
+
+
+def _convert(
+    input_path: Any,
+    output_path: Union[str, Path],
+    format_type: str,
+    dataset_id: Any,
+    options: Dict[str, Any],
+    kwargs: Dict[str, Any],
+) -> bool:
+    """Run the one-input conversion, or the one for several inputs.
+
+    A list or a tuple of inputs is several inputs; anything else is one,
+    and takes the route it always took. A list of one input is one input
+    too, so its store is a one-input store.
+    """
+    if not isinstance(input_path, (list, tuple)):
+        return _run_conversion(
+            input_path, output_path, format_type, dataset_id, **options, **kwargs
+        )
+    pairs = _paired_inputs(input_path, dataset_id)
+    if pairs is None:
+        return False
+    if len(pairs) == 1:
+        only_input, only_id = pairs[0]
+        return _run_conversion(
+            only_input, output_path, format_type, only_id, **options, **kwargs
+        )
+    return _run_several(pairs, output_path, format_type, options, kwargs)
+
+
 def convert_msi(
-    input_path: Union[str, Path],
+    input_path: Union[str, Path, Sequence[Union[str, Path]]],
     output_path: Union[str, Path],
     format_type: str = "spatialdata",
-    dataset_id: str = "msi_dataset",
+    dataset_id: Union[str, Sequence[str]] = "msi_dataset",
     pixel_size_um: Optional[PixelSize] = None,
     handle_3d: bool = False,
     z_spacing_um: Optional[float] = None,
@@ -1271,10 +1746,15 @@ def convert_msi(
     accepts user-specified values.
 
     Args:
-        input_path: Path to input MSI data file or directory
+        input_path: Path to input MSI data file or directory. A list or
+            a tuple of paths converts several inputs of one experiment
+            into one store, one dataset per input (see "Several inputs"
+            below).
         output_path: Path for output file
         format_type: Output format type (default: "spatialdata")
-        dataset_id: Identifier for the dataset
+        dataset_id: Identifier for the dataset. With several inputs, a
+            list with one id for each input, in the same order; there is
+            no default then, and no two may be the same.
         pixel_size_um: In-plane pixel size in micrometers (None for auto).
             One number applies to both axes. A pair ``(x, y)``, as a
             tuple or a list, states the two separately, for a raster
@@ -1440,6 +1920,27 @@ def convert_msi(
         refused with one line naming them; a folder holding one run is
         read as that run (issue #525).
 
+        **Several inputs.** ``convert_msi([a, b, c], out,
+        dataset_id=["x", "y", "z"])`` writes one store that holds three
+        datasets (issue #571). Each is stored exactly as its one-input
+        store has it: the same element names, tables and
+        transformations. All of them share the coordinate system
+        ``global``, each placed as its own source says; nothing is
+        resampled onto another input's raster or mass axis. What a
+        one-input store keeps flat in its root attributes sits per
+        dataset under the root attribute ``msi_datasets``;
+        :func:`thyra.list_datasets` reads both shapes. Every other
+        argument applies to every input. The call is all or nothing:
+        ``True`` only when the store with every dataset is written, and
+        on any failure nothing is at ``output_path``, what was written is
+        set aside in one ``<name>.failed`` folder, and the reason names
+        the input. Refused in one line: a number of ids that is not the
+        number of inputs, an id given twice, two datasets that would
+        write an element of the same name, and a dataset placed in
+        optical-image pixels (FlexImaging alignment; pass
+        ``apply_optical_alignment=False``). A list of one input is one
+        input, and writes a one-input store.
+
     Raises:
         ConversionRefused: Only with ``raise_on_failure=True``. The call was
             refused: a bad argument, an unknown keyword, a path that is
@@ -1465,23 +1966,25 @@ def convert_msi(
     failures = _FailureRecord()
     token = _FAILURES.set(failures)
     try:
-        done = _validate_raise_on_failure(raise_on_failure) and _run_conversion(
+        done = _validate_raise_on_failure(raise_on_failure) and _convert(
             input_path,
             output_path,
             format_type,
             dataset_id,
-            pixel_size_um,
-            handle_3d,
-            z_spacing_um,
-            resampling_config,
-            reader_options,
-            include_optical,
-            apply_optical_alignment,
-            streaming,
-            region,
-            sample_id,
-            sample_name,
-            **kwargs,
+            {
+                "pixel_size_um": pixel_size_um,
+                "handle_3d": handle_3d,
+                "z_spacing_um": z_spacing_um,
+                "resampling_config": resampling_config,
+                "reader_options": reader_options,
+                "include_optical": include_optical,
+                "apply_optical_alignment": apply_optical_alignment,
+                "streaming": streaming,
+                "region": region,
+                "sample_id": sample_id,
+                "sample_name": sample_name,
+            },
+            kwargs,
         )
     finally:
         _FAILURES.reset(token)

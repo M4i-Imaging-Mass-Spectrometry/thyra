@@ -26,10 +26,11 @@ import logging
 import math
 import numbers
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
 from enum import Enum
 from os import PathLike
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -65,6 +66,14 @@ def is_usable_pitch(value: Any) -> bool:
     return math.isfinite(number) and number > 0
 
 
+#: The stores an interrupt arrived too late for, while a caller listens.
+#: ``convert_msi`` with several inputs sets a list here: an interrupt that
+#: one input's conversion survives still has to stop the call (issue #571).
+LATE_INTERRUPTS: ContextVar[Optional[List[str]]] = ContextVar(
+    "thyra_late_interrupts", default=None
+)
+
+
 def log_interrupt_after_save(output_path: Union[str, "PathLike[str]"]) -> None:
     """Say that an interrupt arrived too late to cost the store anything.
 
@@ -72,6 +81,12 @@ def log_interrupt_after_save(output_path: Union[str, "PathLike[str]"]) -> None:
     handler and ``convert_msi``'s -- so the user reads the same thing
     wherever in the cleanup the Ctrl-C landed (issue #500).
     """
+    seen = LATE_INTERRUPTS.get()
+    if seen is not None:
+        # The listener says what became of the call; this store is one
+        # input's part of it, and "was kept" would not be true of it.
+        seen.append(str(output_path))
+        return
     logger.warning(
         "Conversion interrupted after the store was saved. The store at %s "
         "is complete and was kept.",

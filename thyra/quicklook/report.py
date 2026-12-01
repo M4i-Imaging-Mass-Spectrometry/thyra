@@ -19,7 +19,7 @@ import base64
 import html
 import math
 from pathlib import PureWindowsPath
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
 from numpy.typing import NDArray
@@ -387,7 +387,7 @@ def _spectra_sections(store: Store, summary: TableSummary, level: int) -> List[s
     table = store.open_table(summary.name)
     positions = table.positions()
     heading = f"h{level}"
-    stretch = pixel_stretch(store.pixel_size())
+    stretch = pixel_stretch(store.pixel_size(summary.name))
     facts = table_facts(table, positions, table.metadata_block())
     out = [_rows([list(pair) for pair in facts])]
 
@@ -432,10 +432,7 @@ def _as_photo(pixels: NDArray[Any]) -> NDArray[np.uint8]:
 def _optical_section(store: Store, level: int) -> List[str]:
     """The store's optical images, reduced; nothing when it has none."""
     tic_names = {f"{table.name}_tic" for table in store.tables}
-    recorded: Any = store.root_attrs.get("optical_images")
-    elements: Dict[str, Any] = {}
-    if isinstance(recorded, dict) and isinstance(recorded.get("elements"), dict):
-        elements = recorded["elements"]
+    elements = store.optical_records()
     figures = []
     for name in store.image_names():
         if name in tic_names:
@@ -461,6 +458,7 @@ def _optical_section(store: Store, level: int) -> List[str]:
 
 
 def _table_list(store: Store) -> str:
+    several = len(store.datasets) > 1
     rows = []
     for table in store.tables:
         rows_, columns = (
@@ -468,8 +466,43 @@ def _table_list(store: Store) -> str:
             if table.shape
             else ("?", "?")
         )
-        rows.append([table.name, _KIND_LABELS.get(table.kind, "other"), rows_, columns])
-    return _rows(rows, ("Table", "Holds", "Pixels", "Columns"))
+        row = [table.name, _KIND_LABELS.get(table.kind, "other"), rows_, columns]
+        if several:
+            row.insert(1, store.dataset_of(table.name) or "")
+        rows.append(row)
+    header = ["Table", "Holds", "Pixels", "Columns"]
+    if several:
+        header.insert(1, "Dataset")
+    return _rows(rows, header)
+
+
+def _dataset_sections(store: Store, tables: List[TableSummary]) -> List[str]:
+    """The spectra sections of a store of several datasets, a dataset at a time.
+
+    A dataset with one table of spectra shows its sections directly under
+    its heading; one with several adds a heading per table. A table no
+    dataset lists follows the datasets under its own name.
+    """
+    body: List[str] = []
+    listed: Set[str] = set()
+    for dataset_id in store.datasets:
+        own = [table for table in tables if store.dataset_of(table.name) == dataset_id]
+        if not own:
+            continue
+        listed.update(table.name for table in own)
+        body.append(f"<h2>{html.escape(dataset_id)}</h2>")
+        note = pixel_size_note(store.pixel_size(own[0].name), "µm")
+        if note:
+            body.append(f'<p class="note">Each pixel is {html.escape(note)}.</p>')
+        for summary in own:
+            if len(own) > 1:
+                body.append(f"<h3>{html.escape(summary.name)}</h3>")
+            body += _spectra_sections(store, summary, 4 if len(own) > 1 else 3)
+    for summary in tables:
+        if summary.name not in listed:
+            body.append(f"<h2>{html.escape(summary.name)}</h2>")
+            body += _spectra_sections(store, summary, 3)
+    return body
 
 
 def build_report(store: Store) -> str:
@@ -496,11 +529,14 @@ def build_report(store: Store) -> str:
         + (f" Each pixel is {html.escape(pixels)}." if pixels else "")
         + "</p>",
     ]
-    for summary in tables:
-        if len(tables) > 1:
-            body.append(f"<h2>{html.escape(summary.name)}</h2>")
-        level = 3 if len(tables) > 1 else 2
-        body += _spectra_sections(store, summary, level)
+    if len(store.datasets) > 1:
+        body += _dataset_sections(store, tables)
+    else:
+        for summary in tables:
+            if len(tables) > 1:
+                body.append(f"<h2>{html.escape(summary.name)}</h2>")
+            level = 3 if len(tables) > 1 else 2
+            body += _spectra_sections(store, summary, level)
     body += _optical_section(store, 2)
     body += ["<h2>Tables</h2>", _table_list(store)]
 

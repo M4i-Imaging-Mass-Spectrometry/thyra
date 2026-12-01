@@ -42,7 +42,7 @@ will need `--pixel-size`.
   needs both.
 - Thyra reads the pixel size from the file when the file records it. If it
   does not, give it with `--pixel-size`.
-- A file with several z-slices becomes one dataset per slice. Add
+- A file with several z-slices becomes one table per slice. Add
   `--handle-3d` to keep them together as one 3D volume.
 - A file with a mobility array is read too. See
   [Ion mobility and MS/MS](ion-mobility-and-msms.md).

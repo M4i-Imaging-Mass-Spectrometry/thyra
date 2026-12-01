@@ -121,7 +121,7 @@ class TestRenderedHelp:
 
         assert result.exit_code == 0, result.output
         assert "\nOptions:\n" not in result.output, result.output
-        assert "Usage: main [OPTIONS] INPUT OUTPUT" in result.output
+        assert "Usage: main [OPTIONS] INPUT... OUTPUT" in result.output
 
     def test_help_renders_every_declared_section(self):
         result = CliRunner().invoke(main, ["--help"])
