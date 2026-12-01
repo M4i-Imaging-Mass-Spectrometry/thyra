@@ -159,6 +159,32 @@ thyra slide.d slide.zarr --dataset-id mouse_brain
 
 Use letters, digits, `_`, `.` and `-`.
 
+## Put several files in one result
+
+An experiment is often written as several files, such as one for each
+polarity. Give every file, then the result's name, then one `--dataset-id`
+for each file, in the same order:
+
+```bash
+thyra pos.imzML neg.imzML slide.zarr --dataset-id pos --dataset-id neg
+```
+
+Each file becomes one dataset in the result, named after its id. Files of the
+same area lie over each other in a viewer. If one file cannot be converted,
+no result is written.
+
+??? advanced "Advanced: what such a result holds"
+    Each dataset is stored exactly as a conversion of that file alone stores
+    it. It keeps its own pixel size and its own m/z axis, and nothing is
+    resampled to make the files match. Every other option applies to every
+    file.
+
+    The pixel size and the other root attributes sit per dataset, not at the
+    top of the result. From Python, `thyra.list_datasets("slide.zarr")` lists
+    the datasets, and `convert_msi` takes a list of files and a list of ids.
+    [Output format](output-format.md#several-datasets-in-one-store) describes
+    the layout.
+
 ## Keep a record of the conversion
 
 To save everything Thyra reports into a file, add `--log-file`:
