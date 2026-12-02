@@ -7973,3 +7973,125 @@ path, so the long-path warning can appear for an output whose own store
 would not need it. The files do not say how the scans of two filters
 interleave, so nothing in the store orders rows across datasets:
 `obs["acquisition_order"]` counts from 0 in each.
+
+## D94. A Waters run whose scans carry no raster is placed from the line file of its stage script
+
+**Status:** Implemented (2026-12-01), issue #585. No metadata schema
+change. Adds a second source of scan positions to the Waters reader; the
+first, the position in each scan record, is used wherever it describes a
+raster, as before.
+
+**Decision.** When every positioned scan of a Waters run reports the same
+stage position, the reader looks in the `.raw` folder for the line file a
+stage script leaves there, `<date>_<time>_wrensdataMALDI.txt`. If the run
+holds one function, exactly one such file is present and it passes the
+checks below, the scans are placed from it:
+
+- the file holds one number per row. Rows 1 and 2 are the stage position
+  of the first pixel, x and y, in mm. Rows 5 and 6 are the pixel size along
+  x and y, in um. Row 7 is the number of pixels in a line. Row 8 is the
+  number of scans from a line's mark to its first pixel. Row 9 is the mark
+  of the first line. Every later row is the mark of one further line, so a
+  file with N such rows describes N + 1 lines;
+- a line is one pass along x, and all lines run the same way;
+- pixel `c` (from 0) of the line whose mark is `m` is MassLynx scan number
+  `m + row 8 + c`, counting scans from 1, at stage position
+  `(row 1 + c * row 5 / 1000, row 2 + line * row 6 / 1000)` mm;
+- every other scan gets no pixel. Those were taken while the stage settled
+  before a line or flew back after it.
+
+The placed scans then go through the same grid fit as any other run. The
+store records the source under `format_specific["position_source"]`: the
+file's name, its header rows and how many scans were and were not placed.
+`format_specific["pixel_size_source"]` reads `stage script file` on both
+axes, a third value beside the two D83 gave it. The key `position_source`
+is absent from every store whose positions are the ones the scans report,
+so those stores do not change. Regions a method declares (D83) are not
+applied to a run placed this way: the script moved the stage, not the
+method. Such a run is one region, numbered 1, and a request for another
+is refused.
+
+In every other case the run is treated as before. A run whose scans report
+a raster never consults the file. A run of one position without the file is
+refused with the message it always had. With a file that cannot be used,
+the same refusal names the file and says why.
+
+**Why.** A MALDI imaging method normally writes the stage position into
+each scan. A method with imaging switched off does not: the stage is then
+moved by a script, and every scan reports position 0, 0. Thyra refused
+such runs as spot acquisitions. The library still reads every spectrum and
+the precursor of them, so the only thing missing was where each scan
+belongs, and the script's own file states that.
+
+D7 keeps its refusal of a run whose scans share one position, and its
+reason: the runs it measured were spots, calibrations and tuning runs. It
+also records that the MS/MS methods found then were spot acquisitions.
+These three runs are MS/MS images, so that refusal now has this one
+exception, and D7's count of MS/MS runs is not the whole picture.
+
+**Checks.** The file is not used, and the refusal says so, when:
+
+- rows 3 and 4 are not 1 and 1. They were 1 and 1 on every run measured and
+  their meaning is not known. A direction or an axis swap is a plausible
+  one, and guessing it would mirror or transpose the image;
+- a row is not a number, a pixel size is not positive, row 7 is not a whole
+  number of two or more, row 8 or 9 is not a whole number from 0 up, or
+  the two together name a first pixel before the run's first scan;
+- the marks do not rise, or two lines start closer together than a line has
+  pixels;
+- the first line, whose mark is row 9, is more than three scans longer or
+  shorter than the range of the other lines. The lines of one measured run
+  differ by two scans (190 to 192, 182 to 184, 246 to 248);
+- the last line starts beyond the run's last scan. A run that ends inside
+  its last line is placed as far as it goes;
+- the run holds more than one function, or the folder holds two such files.
+
+A run that goes on after its last listed line for longer than a line takes
+is still placed, with a warning: the listed lines are right, and the stage
+may have rastered further lines the file does not name. The measured runs
+end 31 to 36 scans after their last pixel.
+
+**Measured.** Three Synapt G2-Si MALDI MS/MS runs with ion mobility on:
+`waters_g2si_scripted_msms_885` (64,349 scans, 336 listed marks, 153 pixels
+a line), `waters_g2si_scripted_msms_754` (32,358 scans, 175 marks, 146
+pixels) and `waters_g2si_scripted_msms_782` (65,398 scans, 264 marks, 205
+pixels). Each has pixel sizes 50 and 50 um, row 8 = 6 and row 9 = 2.
+
+The laboratory that acquired them had processed each run into a copy that
+holds only the placed scans and carries a stage position in every scan
+record. Those copies are the reference. Every scan of a copy was matched to
+its original by its spectrum: 51,561, 25,696 and 54,325 scans, 131,582 in
+all. Each is the scan the rule above names, at the position the rule
+gives, with no exception. The copies hold 337, 176 and 265 lines, one more
+than the listed marks. Their retention times are those of the next
+original scan, so matching by time alone is off by one.
+
+The spectra agree with this independently of the copies. Scans outside
+the placed ones hold no ions, or a single stray count, for 5 scans before
+each line and 31 to 40 after it. Adjacent lines correlate at 0.76 to 0.87
+in the same direction and at -0.12 to 0.36 with the next line reversed, so
+the stage flies back and does not turn around. The total ion images show a
+brain section and two other tissue sections with no shear between lines.
+Placing lines on a fixed period, ignoring the marks, drifts by up to 7
+scans, because the lines are not all the same number of scans long.
+
+The laser is on for two more scans at the end of each line than the file
+counts. The reference copies leave those two out, and so does Thyra: the
+store then holds the pixels the laboratory's own copy holds.
+
+**Not measured.** A file whose rows 8 and 9 differ from 6 and 2: the three
+runs share both values. The rule uses each row as written, and for another
+value it rests on the meaning these three runs suggest. A run that ends
+inside its last line. Any instrument other than a Synapt G2-Si. Whether x
+and y of the file are the stage's own axes: the positions are the ones the
+laboratory's copies state, not an independent reading of the stage.
+
+**Not done.** A run with more than one function. A run whose scans report
+no position at all, as opposed to one shared position. Runs acquired one
+`.raw` per line, whose line number is in the file name (issue #586). A
+changed wording of the refusal for runs with no positions (issue #587).
+
+**Known limits.** The two lit scans at the end of each line are not
+converted. A scan record's position is in mm and -1.0 on both axes means
+"no position", so a pixel at exactly that position is moved by the
+smallest step a float allows; it stays the pixel it was.

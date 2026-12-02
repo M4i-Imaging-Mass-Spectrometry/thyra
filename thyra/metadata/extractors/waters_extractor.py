@@ -482,12 +482,21 @@ class WatersMetadataExtractor(MetadataExtractor):
         ``placement_shift_um``: the region's stage origin minus the stage
         position of the pixel column and row it was placed on, in um
         (+9.2 when the origin lies 9.2 um beyond that column).
+
+        ``position_source`` is present only when the scans were placed from
+        the line file of a stage script, their own records carrying no
+        raster (D94): the file's name, its header rows and how many scans
+        it placed. Without the key the positions are the ones the scans
+        report.
         """
         grid = self._imaging_grid
         provenance: Dict[str, Any] = {}
         source = getattr(grid, "pixel_size_source", None)
         if source is not None:
             provenance["pixel_size_source"] = {"x": source[0], "y": source[1]}
+        position_source = getattr(grid, "position_source", None)
+        if isinstance(position_source, dict):
+            provenance["position_source"] = dict(position_source)
         if getattr(grid, "regions", ()):
             provenance["regions"] = [
                 {

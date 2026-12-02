@@ -124,7 +124,7 @@ followed by a ``Translation`` to the source's origin:
 | Bruker timsTOF, rapifleX, solariX | the raster index of grid position 0 (``coordinate_offsets_px``), times the pitch |
 | imzML, mzPeak | the same; a file numbered from 1 has an origin one pitch from 0 |
 | PHI | 0, which it states |
-| Waters | the fitted stage origin, a measured stage position in micrometers |
+| Waters | the fitted stage origin, a measured stage position in micrometers (for a run placed from a stage script's line file, the position that file states) |
 
 ``origin_source`` says which kind it is: ``"raster_index"`` or
 ``"stage_position"``. A raster index times the pitch is a position in the

@@ -89,8 +89,10 @@ class ScanInfoData:
     is_profile: int
     precursor_mz: float
     rt: float
-    laser_x_pos: float  # in mm from DLL
-    laser_y_pos: float  # in mm from DLL
+    # In mm, as the DLL reports them. On a run a stage script acquired they
+    # are the positions its line file states instead (scripted_stage, D94).
+    laser_x_pos: float
+    laser_y_pos: float
     #: The quadrupole isolation window and collision energy of an MS/MS
     #: scan, as MassLynx reports them; 0.0 when a Synapt scan is MS1. A
     #: Cyclic IMS reports a precursor on full scans too, so the function's
