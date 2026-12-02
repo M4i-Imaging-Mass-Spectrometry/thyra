@@ -7980,24 +7980,25 @@ interleave, so nothing in the store orders rows across datasets:
 
 ## D95. The precursor split of an iprm-PASEF run holds the scheduled windows only
 
-**Status:** Implemented (2026-12-01): a measurement, with no code and no
-store change. Supersedes the first known limit of D37 ("no MALDI iprm-PASEF
-run has been measured") and answers its fourth for these runs: they do not
-use `PrmFrameMsMsInfo`. Narrows what D1, D2, D34 and D37 say about the
-blocks of a split adding back up to the summed table. That holds where the
-windows cover every scan that carries ion current, which the PASEF runs
-measured do and these iprm-PASEF runs do not. What stays exact everywhere
-is each block: it holds the current inside its window.
+**Status:** Implemented (2026-12-02): a measurement and a decision, with no
+code and no store change. Supersedes the first known limit of D37 ("no
+MALDI iprm-PASEF run has been measured") and answers its fourth for these
+runs: they do not use `PrmFrameMsMsInfo`. Narrows what D1, D2, D34 and D37
+say about the blocks of a split adding back up to the summed table. That
+holds where the windows cover every scan that carries ion current, which
+the PASEF runs measured do and these iprm-PASEF runs do not. What stays
+exact everywhere is each block: it holds the current inside its window.
 
 **Decision.** On a MALDI iprm-PASEF run, a precursor's block in
 `{table}_msms` holds what was recorded inside the scan range its window
-states in `DiaFrameMsMsWindows`, and nothing else. Ion current recorded
-outside every window stays in the summed table and is given to no
-precursor. `uns["demultiplexed_current"]` says how much the split holds,
-and the conversion says it at `WARNING`.
+states in `DiaFrameMsMsWindows`, and nothing else. The rest of the stretch
+in which the quadrupole holds that precursor's m/z is not added: not into
+the precursor's block, and not as a second block beside it. That current
+stays in the summed table only. `uns["demultiplexed_current"]` says how
+much the split holds, and the conversion says it at `WARNING`.
 
-**What was measured.** The three iprm-PASEF runs of MassIVE MSV000097837
-(timsTOF fleX, acquisition software version 6.0.3, a fungal-bacterial co-culture,
+**The runs.** The three iprm-PASEF runs of MassIVE MSV000097837 (timsTOF
+fleX, acquisition software version 6.0.3, positive mode,
 doi:10.1021/acs.analchem.5c02787), converted with the defaults:
 
 | run | frames | `MsMsType` | window groups | precursors | pixels | `{table}_msms` | `current_ratio` |
@@ -8009,65 +8010,88 @@ doi:10.1021/acs.analchem.5c02787), converted with the defaults:
 This is the layout D37 split on a synthetic file: every frame is of type
 9, all frames name one window group, and there are no survey frames. The
 files have no `PasefFrameMsMsInfo` table, and their `PrmFrameMsMsInfo` and
-`FrameMsMsInfo` tables are empty.
-One frame per raster position, seven regions, positive mode. The windows are 36 to 64
-scans wide on a ramp of 2,274 scans and do not touch each other.
+`FrameMsMsInfo` tables are empty. One frame per raster position, seven
+regions. The windows are 36 to 64 scans wide on a ramp of 2,274 scans and
+do not touch each other. On the first 128 pixels of each run, the columns
+of every precursor add up to the raw current inside its window, and the
+summed table less the split is the current outside every window (the
+gated test below). In every block of the full runs, less than 0.6% of the
+current lies more than 3 Da above the precursor m/z.
 
-Read from the raw scans, a block is exact: on the first 128 pixels of each
-run, the columns of every precursor add up to the current inside its
-window, and the summed table less the split is the current outside every
-window (the gated test below). In every block of the full runs, less than
-0.6% of the current lies more than 3 Da above the precursor m/z.
+**Where the window sits.** `analysis.tdf` says which m/z the quadrupole
+holds at every scan. Its frame properties `MSMS_Pasef_Masses` and
+`MSMS_Pasef_Triggers` list the precursors and the scan at which the
+quadrupole switches to each one: 0, 930, 1123 and 1241 on run 1; 0, 1032,
+1107, 1161 and 1360 on run 2; 0, 1041 and 1121 on run 3. Each switch is one
+scan after a window's `ScanNumEnd`. So the quadrupole holds a precursor's
+m/z from one switch to the next, every scan of the ramp lies in one such
+stretch, and the window is the last part of its stretch. The windows equal
+the 1/K0 ranges of the method's precursor list, stored with each run
+(within 0.0012). The collision energy is one linear ramp over the
+mobility range, 75 to 35 eV, not a step per precursor.
 
-The split does not add back up, because the windows hold about half of the
-current. The rest was recorded between and beside them. On run 1, read
-from every tenth frame, the current sits in five stretches of the ramp, 46
-to 177 scans long, with gaps of 17 to 26 scans that hold almost none. Four
-of the stretches each contain one window and begin well before it. Ions
-within about 1 Da of a target's own m/z arrive outside its window too: 96%
-of them fall inside for one target of run 1, 28% for another, 13% for one
-of run 3.
+**What the rest of a stretch holds.** Measured on every fifth frame of
+each run. The current outside the windows was fitted, by non-negative
+least squares, with the fragment spectra of the windows:
 
-`analysis.tdf` says what the quadrupole isolated there. Its frame
-properties `MSMS_Pasef_Masses` and `MSMS_Pasef_Triggers` list the
-precursors and the scan at which the quadrupole switches to each one: 0,
-930, 1123 and 1241 on run 1. Every switch is one scan after a window's
-`ScanNumEnd`. So the quadrupole holds a precursor's m/z from one switch to
-the next, and its window is the last part of that stretch. The windows
-equal the 1/K0 ranges of the method's precursor list. Every scan of the
-ramp lies in one precursor's stretch. Outside the windows, 0.1 to 2.2% of
-a stretch's current lies more than 1 Da above the m/z isolated there, for
-9 of the 12 precursors. For the other three it is 5 to 19%: their stretch
-before the window starts with the scans just after a switch, which still
-carry the previous, heavier precursor.
+| run | current outside the windows | matches no window | matches its own window | matches another precursor's |
+| --- | --- | --- | --- | --- |
+| precursors 1 | 44.4% of the ramp | 86.3% | 13.1% | 0.7% |
+| precursors 2 | 49.6% | 87.7% | 7.0% | 5.3% |
+| precursors 3 | 46.7% | 94.3% | 2.0% | 3.7% |
 
-That current is mostly other ions. On run 2, the intact ion before the
-first window sits at m/z 608.459, against 608.357 inside it. Fitted with
-the windows' own fragment spectra, 86 to 94% of the current outside the
-windows matches none of them. The scans just after a switch still carry
-the previous precursor's fragments, between 0.1 and 5% of that window's
-current, and then hold almost nothing for about 12 scans.
+So most of it is other ions at the isolated m/z, at another mobility. Two
+examples. On run 2, the current within 0.25 of 608.3601 centres at 608.43
+before the first window and at 608.35 inside it. On run 1, the current
+within 0.25 of 655.2726 is 9.2% of its window's current and 0.1% of the
+current before the window, while 19.4% of the current outside that window
+matches the window's own fragment spectrum.
 
-**The objection.** Give each precursor its whole stretch, so the split
-adds back up. It did not win. The file does say which m/z the quadrupole
-held there, but the window is the mobility range the method chose for the
-compound. Most of the rest comes from other ions at that m/z, and adding
-them would blur the precursor ion image. A block for the rest of each
-stretch, kept apart from the precursor's block, would add back up without
-mixing them. It is not written; it would change what a store holds.
+The scans just after a switch still carry the previous precursor's
+fragments: between 0.1 and 4.6% of that window's current, in the first 20
+scans. After those fragments, almost nothing arrives until about 20 scans
+after the switch. That is the 1.65 ms switching time the run records, at
+0.088 ms per scan.
+
+**The exports of the same runs.** The data set also holds an imzML export
+of each run. Each holds one centroided spectrum per pixel, with no
+precursor and no mobility. On runs 2 and 3, a pixel's total in the export
+is 1.015 and 1.016 times the raw frame's whole-ramp current (median of 300
+pixels), against 2.1 and 1.9 times its current inside the windows. On
+all three runs the summed export spectrum matches the whole ramp (cosine
+0.999 to 0.9998) better than the windows (0.75 to 0.98). The run 1 export
+is normalised, so only its spectral shape compares. The exports hold what
+the summed table holds, and no split by precursor.
+
+**Alternatives considered.**
+
+- Give each precursor its whole stretch, so the split adds back up. Not
+  taken: the file does say which m/z the quadrupole held there, but most of
+  that current comes from other ions at that m/z. Adding it would blur the
+  precursor ion image with them.
+- Write the rest of each stretch as a second block per precursor, kept
+  apart from the window's block, so the split adds back up without mixing
+  them. Not taken: it would add to every such store a block that is mostly
+  not the targeted compounds, and its first scans belong to the previous
+  precursor.
+- Move each block's end past the switch, to keep the previous window's
+  last fragments. Not taken: how far is not stored, and the share at stake
+  is at most 4.6% of a window's current.
 
 **Known limits.**
 
 - One data set, one instrument, one software version, positive mode. What
   another version of the acquisition software stores is not known.
+- Which ions make up the current outside the windows is not known.
+- How the vendor's own software splits a run by precursor is not known:
+  the exports do not show it.
 - The windows of these runs never touch, so the half-open reading of a
   scan range (D37) is still not compared with a vendor output.
-- The data set's imzML exports of these runs hold one summed spectrum per
-  pixel, with no precursor. They match the whole ramp, not the windows, so
-  they say nothing about how the vendor splits by precursor.
-- The stretches are read from `MSMS_Pasef_Triggers` on these three runs
-  only. Thyra does not read that property.
+- Thyra does not read `MSMS_Pasef_Triggers`; the stretches are measured on
+  these three runs only.
 - An iprm-PASEF run that keeps survey frames has still not been seen.
 
-The test is `tests/integration/test_bruker_iprm_pasef_real_data.py`. It
-runs when `THYRA_BRUKER_IPRM_PASEF_DATASET` names one of these runs.
+The test is `tests/integration/test_bruker_iprm_pasef_real_data.py`, which
+runs when `THYRA_BRUKER_IPRM_PASEF_DATASET` names one of these runs. The
+measurement is `tests/tools/iprm_pasef_stretches.py`, whose header names
+the data set's files.

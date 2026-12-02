@@ -116,6 +116,9 @@ image = np.asarray(msms.X[:, block].sum(axis=1)).ravel()
 The first line lists the precursors. The last line adds up all fragments of
 precursor 0, one value per pixel.
 
+On an iprm-PASEF run, each precursor keeps only the fragments from its
+mobility window. The spectra table keeps all the signal.
+
 ??? advanced "Advanced: two precursors at the same m/z"
     A method can pick the same m/z twice, at two mobility values. That is how
     isomers are targeted. Thyra keeps them apart, so always select a
@@ -139,9 +142,6 @@ precursor 0, one value per pixel.
   range can lap. Their drift time then says little about their mobility.
 - diaPASEF and data-dependent PASEF runs give the spectra table only. Their
   list of precursors changes from pixel to pixel.
-- On a MALDI iprm-PASEF run, the MS/MS table holds about half the
-  signal. The spectra table holds all of it. Measured on MassIVE
-  MSV000097837.
 
 ## Go deeper
 
