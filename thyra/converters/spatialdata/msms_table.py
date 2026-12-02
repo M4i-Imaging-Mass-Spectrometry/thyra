@@ -29,7 +29,9 @@ The fragment axis is the MSI table's own mass axis: a feature is a
 ``(precursor, mass axis column)`` pair, so a fragment column of this table
 and the corresponding column of the summed table are the same m/z bin, and
 the demultiplexed columns of a pixel add back up to what the summed table
-holds there.
+holds there when the windows cover every scan that carries ion current. On
+an iprm-PASEF run they do not (D95): what is recorded between the windows is
+in the summed table only.
 
 Like its mobility sibling, the table is built in two passes through
 :class:`~thyra.converters.spatialdata.csc_assembly.CscAssembly` -- count

@@ -2526,9 +2526,9 @@ class BrukerReader(BrukerBaseMSIReader):
     # survey scan, everything else is MS2 of some flavour. Which table
     # carries the precursor detail depends on the flavour -- PASEF frames
     # (type 8) list one row per isolation window in ``PasefFrameMsMsInfo``;
-    # DIA frames (type 9: diaPASEF; reportedly MALDI iprm-PASEF) name a window
-    # group in ``DiaFrameMsMsInfo`` whose windows are listed in
-    # ``DiaFrameMsMsWindows``; single-precursor frames (type 2) carry one
+    # DIA frames (type 9: diaPASEF, and the MALDI iprm-PASEF runs measured,
+    # D95) name a window group in ``DiaFrameMsMsInfo`` whose windows are listed
+    # in ``DiaFrameMsMsWindows``; single-precursor frames (type 2) carry one
     # row per frame in ``FrameMsMsInfo``.
     # ------------------------------------------------------------------
 

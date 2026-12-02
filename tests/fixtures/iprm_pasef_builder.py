@@ -1,7 +1,7 @@
 """Turn a copy of ``synthetic_tims.d`` into a type-9 (DIA-layout) acquisition.
 
-Type-9 (DIA) fragment frames -- the layout MALDI iprm-PASEF is reported to
-use; no such MALDI run has been measured -- keep their isolation windows in
+Type-9 (DIA) fragment frames -- the layout the MALDI iprm-PASEF runs measured use (D95) --
+keep their isolation windows in
 the DIA tables: ``DiaFrameMsMsInfo`` maps each
 fragment frame to a window group and ``DiaFrameMsMsWindows`` lists the
 group's windows, one row per ``[ScanNumBegin, ScanNumEnd)`` slice of the
@@ -31,9 +31,9 @@ spots, changing only the database:
 Group 1 holds three windows centred on the planted ions' apex scans (80,
 120, 160 of 240); the first two share scan 100 as their boundary.
 
-Nothing about a real MALDI iprm-PASEF run is measured here: how its survey
-and fragment frames share a spot, and whether it uses one window group or
-several, are still open.
+Nothing about a real MALDI iprm-PASEF run is measured here. The real runs
+measured so far (D95) use one window group and keep no survey frames; how a
+run that keeps them shares a spot between the two is still open.
 """
 
 from __future__ import annotations
