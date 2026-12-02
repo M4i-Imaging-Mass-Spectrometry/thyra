@@ -8026,15 +8026,35 @@ to 177 scans long, with gaps of 17 to 26 scans that hold almost none. Four
 of the stretches each contain one window and begin well before it. Ions
 within about 1 Da of a target's own m/z arrive outside its window too: 96%
 of them fall inside for one target of run 1, 28% for another, 13% for one
-of run 3. So the instrument records for longer than a window says, and
-`analysis.tdf` does not say what it isolated there.
+of run 3.
 
-**The objection.** Give the current between two windows to the nearer
-one, so the split adds back up. It did not win. The scan range is the
-mobility range the method chose for a compound, and ions of the same m/z
-at another mobility are what that choice leaves out. Which target the
-quadrupole was set to between two windows is not in `analysis.tdf`, so a
-wider block would hold a guess. D2 refuses a split that is not exact.
+`analysis.tdf` says what the quadrupole isolated there. Its frame
+properties `MSMS_Pasef_Masses` and `MSMS_Pasef_Triggers` list the
+precursors and the scan at which the quadrupole switches to each one: 0,
+930, 1123 and 1241 on run 1. Every switch is one scan after a window's
+`ScanNumEnd`. So the quadrupole holds a precursor's m/z from one switch to
+the next, and its window is the last part of that stretch. The windows
+equal the 1/K0 ranges of the method's precursor list. Every scan of the
+ramp lies in one precursor's stretch. Outside the windows, 0.1 to 2.2% of
+a stretch's current lies more than 1 Da above the m/z isolated there, for
+9 of the 12 precursors. For the other three it is 5 to 19%: their stretch
+before the window starts with the scans just after a switch, which still
+carry the previous, heavier precursor.
+
+That current is mostly other ions. On run 2, the intact ion before the
+first window sits at m/z 608.459, against 608.357 inside it. Fitted with
+the windows' own fragment spectra, 86 to 94% of the current outside the
+windows matches none of them. The scans just after a switch still carry
+the previous precursor's fragments, between 0.1 and 5% of that window's
+current, and then hold almost nothing for about 12 scans.
+
+**The objection.** Give each precursor its whole stretch, so the split
+adds back up. It did not win. The file does say which m/z the quadrupole
+held there, but the window is the mobility range the method chose for the
+compound. Most of the rest comes from other ions at that m/z, and adding
+them would blur the precursor ion image. A block for the rest of each
+stretch, kept apart from the precursor's block, would add back up without
+mixing them. It is not written; it would change what a store holds.
 
 **Known limits.**
 
@@ -8042,10 +8062,11 @@ wider block would hold a guess. D2 refuses a split that is not exact.
   another version of the acquisition software stores is not known.
 - The windows of these runs never touch, so the half-open reading of a
   scan range (D37) is still not compared with a vendor output.
-- The method stored with run 1 lists each precursor with an m/z and a 1/K0
-  range 0.04 wide, which is the window the database states. It does not
-  say what the quadrupole does between two windows.
-- The split was not compared with the vendor's own per-precursor output.
+- The data set's imzML exports of these runs hold one summed spectrum per
+  pixel, with no precursor. They match the whole ramp, not the windows, so
+  they say nothing about how the vendor splits by precursor.
+- The stretches are read from `MSMS_Pasef_Triggers` on these three runs
+  only. Thyra does not read that property.
 - An iprm-PASEF run that keeps survey frames has still not been seen.
 
 The test is `tests/integration/test_bruker_iprm_pasef_real_data.py`. It
