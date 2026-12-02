@@ -14,18 +14,25 @@ while the interval count does not (issue #227). Fitting origin, pitch and
 count, then indexing by ``round((pos - origin) / pitch)``, is right in both
 cases and is what lets a function be tested against the raster it claims to
 belong to (issue #232).
+
+One kind of run carries no raster in its scans: a script moved the stage,
+and every scan reports the same position. Its scan records are given the
+positions the script's line file states before anything here is fitted
+(:mod:`thyra.readers.waters.scripted_stage`, D94), so from the fit onwards
+such a run is a raster like any other.
 """
 
 import logging
 import statistics
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from math import isfinite
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 
 from ...errors import ConversionRefused
 from .instrument import DeclaredRegion, StagePattern
 from .masslynx_lib import NO_POSITION, FunctionType, MassLynxLib, ScanInfoData
+from .scripted_stage import LineMarks, UnusableLineMarks, place_scans
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +73,8 @@ _REPORTABLE_SHIFT_UM = 0.01
 
 _STAGE_POSITIONS = "stage positions"
 _METHOD_STEP = "method step"
+#: The scans carry no raster and the line file of a stage script placed them (D94).
+_SCRIPT_FILE = "stage script file"
 _NO_SOURCE = "none"
 
 
@@ -193,6 +202,16 @@ class ImagingGrid:
     position_map: Dict[Tuple[float, float], Tuple[int, int, int]] = field(
         default_factory=dict, repr=False
     )
+    #: What placed the scans when their own records carry no raster and the
+    #: line file of a stage script does (D94): the file's name and header
+    #: and the scans placed, as :func:`scripted_stage.place_scans` reports
+    #: them. ``None`` on every grid built from the positions the scans
+    #: report. ``scan_map`` then holds the positions the file gives, not
+    #: the library's.
+    position_source: Optional[Dict[str, Any]] = None
+    #: A line file that is in the run folder and could not place the scans,
+    #: kept so a re-fit can still say so in its refusal.
+    unused_line_file: Optional[UnusableLineMarks] = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         """Derive the pixel size sources of a grid built without them."""
@@ -934,6 +953,8 @@ def _grid_from_scan_map(
     allow_single_position: bool = False,
     pattern: Optional[StagePattern] = None,
     region: Optional[int] = None,
+    position_source: Optional[Dict[str, Any]] = None,
+    unused_line_file: Optional[UnusableLineMarks] = None,
 ) -> ImagingGrid:
     """Fit a grid to the stage readings already collected in ``scan_map``.
 
@@ -954,9 +975,21 @@ def _grid_from_scan_map(
     axis. Its regions, when every scan lies in exactly one of them, are
     fitted one by one and placed on a shared grid (see
     :class:`RegionPlacement`); ``region`` keeps one of them.
+
+    ``position_source`` says the positions in ``scan_map`` were given by
+    the line file of a stage script (D94); the grid carries it.
+    ``unused_line_file`` is such a file that could not be used: the
+    single-position refusal names it and says why.
     """
     census = _census(scan_map, functions)
-    _warn_on_census(census)
+    # Positions a line file gave are finite, and one that reads -1.0 mm on
+    # a single axis is a pixel of the raster, not a reading to doubt (D94).
+    if position_source is None:
+        _warn_on_census(census)
+    elif pattern is not None and pattern.regions:
+        # The script moved the stage, not the method: the regions the
+        # method declares say nothing about where these scans lie.
+        pattern = replace(pattern, regions=())
 
     if not census.x_positions or not census.y_positions:
         raise ConversionRefused("No valid laser positions found in Waters imaging data")
@@ -965,7 +998,10 @@ def _grid_from_scan_map(
     fit = _fit_scope(scope, pattern)
     x_lattice, y_lattice = fit.x_lattice, fit.y_lattice
 
-    if len(fit.placements) < 2:
+    # Scans a line file left out carry the sentinel because they belong to
+    # no pixel, and a pixel at the sentinel position is kept (D94), so the
+    # warning would be wrong on both counts there.
+    if len(fit.placements) < 2 and position_source is None:
         _warn_on_sentinel_pixel(census, x_lattice, y_lattice)
 
     # A stage that never moved is not a raster. The check above only catches
@@ -991,9 +1027,17 @@ def _grid_from_scan_map(
             f"acquisition, not an image -- Thyra has no raster to build "
             f"from it."
         )
+        if unused_line_file is not None:
+            no_raster_reason += unused_line_file.note()
         if not allow_single_position:
             raise ConversionRefused(no_raster_reason)
         pixel_sizes, sources = (0.0, 0.0), (_NO_SOURCE, _NO_SOURCE)
+    if position_source is not None:
+        # The pitch was fitted to positions the line file gave.
+        sources = (
+            _SCRIPT_FILE if sources[0] == _STAGE_POSITIONS else sources[0],
+            _SCRIPT_FILE if sources[1] == _STAGE_POSITIONS else sources[1],
+        )
 
     # Laser positions are pixel *centres*, so the span from the first to the
     # last is N - 1 pitches, not N. This used to divide by the count, which
@@ -1033,6 +1077,8 @@ def _grid_from_scan_map(
         declared=scope.declared,
         pattern=pattern,
         position_map=fit.position_map,
+        position_source=position_source,
+        unused_line_file=unused_line_file,
     )
     if no_raster_reason is None:
         # On a single position every scan shares the one pixel; saying so
@@ -1090,6 +1136,7 @@ def build_imaging_grid(
     allow_single_position: bool = False,
     pattern: Optional[StagePattern] = None,
     region: Optional[int] = None,
+    line_marks: Union[LineMarks, UnusableLineMarks, None] = None,
 ) -> ImagingGrid:
     """Build imaging grid by scanning all functions/scans for laser coordinates.
 
@@ -1114,6 +1161,11 @@ def build_imaging_grid(
             regions are placed one by one on a shared grid.
         region: Keep one declared region. A run that declares none is
             region 1 as a whole.
+        line_marks: The line file a stage script left in the run folder, as
+            :func:`scripted_stage.read_line_marks` returns it. Used only
+            when every positioned scan of ``include_functions`` reports
+            one stage position: the scans are then placed from the file
+            (D94). A run whose scans carry a raster ignores it.
 
     Returns:
         ImagingGrid with coordinate maps and pixel metadata.
@@ -1133,9 +1185,39 @@ def build_imaging_grid(
         for scan in range(n_scans):
             scan_map[(func, scan)] = ml.get_scan_info(handle, func, scan)
 
+    position_source: Optional[Dict[str, Any]] = None
+    unused: Optional[UnusableLineMarks] = None
+    if isinstance(line_marks, UnusableLineMarks):
+        unused = line_marks
+    elif line_marks is not None and _shares_one_position(scan_map, include_functions):
+        placed = place_scans(scan_map, line_marks)
+        if isinstance(placed, UnusableLineMarks):
+            unused = placed
+        else:
+            scan_map, position_source = placed
+
     return _grid_from_scan_map(
-        scan_map, include_functions, allow_single_position, pattern, region
+        scan_map,
+        include_functions,
+        allow_single_position,
+        pattern,
+        region,
+        position_source=position_source,
+        unused_line_file=unused,
     )
+
+
+def _shares_one_position(
+    scan_map: Dict[Tuple[int, int], ScanInfoData],
+    functions: Optional[Iterable[int]],
+) -> bool:
+    """Whether every positioned scan of ``functions`` reports one position.
+
+    That is the run the grid build refuses as a single pixel, and the only
+    one the line file of a stage script is consulted for (D94).
+    """
+    census = _census(scan_map, functions)
+    return len(set(zip(census.x_positions, census.y_positions))) == 1
 
 
 def regrid_for_functions(
@@ -1169,6 +1251,8 @@ def regrid_for_functions(
         allow_single_position,
         pattern if pattern is not None else grid.pattern,
         region if region is not None else grid.selected_region,
+        position_source=grid.position_source,
+        unused_line_file=grid.unused_line_file,
     )
     same = (
         refitted.pixel_count_x == grid.pixel_count_x

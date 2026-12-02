@@ -416,6 +416,17 @@ pixel size is then the method's `MaldiXStep` or `MaldiYStep`, and
 `format_specific.pixel_size_source` says which axis came from where. Without
 a declared step the conversion still asks for `--pixel-size`.
 
+**Stage scripts.** A run whose stage was moved by a script reports the same
+stage position in every scan. Thyra then looks in the `.raw` folder for the
+script's line file, `<date>_<time>_wrensdataMALDI.txt`. The file gives the
+first pixel's position, the pixel size, the pixels in a line and the scan
+each line starts at. Thyra places the scans from it and records the file and
+its header rows in `format_specific.position_source`;
+`format_specific.pixel_size_source` then reads `stage script file`. Scans
+taken while the stage flew back to the next line get no pixel. This needs a run with one
+function and exactly one such file. Without the file, or with one Thyra
+cannot use, the run is refused and the message says why.
+
 The fitted origin, the smallest stage reading on each axis in micrometres,
 is where pixel 0 sits. It is stored as `stage_offset_um` and is the
 translation of the `"acquisition"` coordinate system, so two runs of one

@@ -56,6 +56,7 @@ from .lockmass import (
     survey_reference_scans,
 )
 from .masslynx_lib import FunctionType, MassLynxLib, ScanInfoData
+from .scripted_stage import LineMarks, UnusableLineMarks, read_line_marks
 
 logger = logging.getLogger(__name__)
 
@@ -164,6 +165,11 @@ class WatersReader(BaseMSIReader):
     A run whose method declares regions (a ``MultiRegions`` table) is
     gridded region by region, and ``region=`` converts one of them; see
     :mod:`thyra.readers.waters.imaging_grid`.
+
+    A run whose scans all report one stage position because a script moved
+    the stage is placed from the line file that script left in the run
+    folder, when it left one; see :mod:`thyra.readers.waters.scripted_stage`
+    (D94).
     """
 
     selects_regions = True
@@ -221,6 +227,11 @@ class WatersReader(BaseMSIReader):
         # read from a side file. A requested region is checked against it
         # here, before the library opens anything.
         self._pattern: Optional[StagePattern] = read_stage_pattern(self.data_path)
+        # The line file a stage script left in the run folder, if any. The
+        # grid build turns to it only when the scans carry no raster (D94).
+        self._line_marks: Union[LineMarks, UnusableLineMarks, None] = read_line_marks(
+            self.data_path
+        )
         self._region: Optional[int] = self._checked_region(region)
         if use_centroid is None:
             use_centroid = not self._instrument.is_mrt
@@ -578,6 +589,7 @@ class WatersReader(BaseMSIReader):
             allow_single_position=self._metadata_only,
             pattern=self._pattern,
             region=self._region,
+            line_marks=self._line_marks,
         )
 
         # Which functions hold the image: the raster chunks MassLynx named

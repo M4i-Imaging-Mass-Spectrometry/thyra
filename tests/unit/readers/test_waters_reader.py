@@ -2027,6 +2027,7 @@ def _region_reader(mock_ml_cls, mock_build_grid, raw_dir, region=None, method=Tr
         allow_single_position=False,
         pattern=None,
         region=None,
+        line_marks=None,
     ):
         return _grid_from_scan_map(
             scan_map, include_functions, allow_single_position, pattern, region

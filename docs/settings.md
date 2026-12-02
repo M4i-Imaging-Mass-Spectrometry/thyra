@@ -166,12 +166,49 @@ polarity. Give every file, then the result's name, then one `--dataset-id`
 for each file, in the same order:
 
 ```bash
-thyra pos.imzML neg.imzML slide.zarr --dataset-id pos --dataset-id neg
+thyra pos_low.imzML pos_high.imzML neg.imzML brain.zarr --dataset-id pos_low --dataset-id pos_high --dataset-id neg
 ```
 
 Each file becomes one dataset in the result, named after its id. Files of the
-same area lie over each other in a viewer. If one file cannot be converted,
-no result is written.
+same area lie over each other. If one file cannot be converted, no result is
+written.
+
+Here are three files of one mouse brain section in one result. Each tab shows
+one molecule from one file.
+
+=== "Adenosine (positive, low masses)"
+
+    ![Ion image of adenosine, m/z 268.104, from the positive-mode file with the low mass range](assets/several-files-adenosine.png)
+
+=== "A lipid, PC 38:6 (positive, high masses)"
+
+    ![Ion image of the lipid PC 38:6, m/z 806.570, from the positive-mode file with the high mass range](assets/several-files-pc-38-6.png)
+
+=== "NAAG (negative)"
+
+    ![Ion image of NAAG, m/z 303.083, from the negative-mode file](assets/several-files-naag.png)
+
+Data: [Monaghan and others, 2026](https://doi.org/10.1002/ijc.70707).
+
+??? advanced "Advanced: how these pictures were made"
+    One command for each molecule, after the conversion above:
+
+    ```bash
+    thyra ion-image brain.zarr 268.1040
+    thyra ion-image brain.zarr 806.5702
+    thyra ion-image brain.zarr 303.0834
+    ```
+
+    A command writes one picture for every dataset whose mass range holds
+    that m/z. Each file name ends with the name of the dataset's table.
+    Each picture is drawn with its own dataset's pixel size. Here the
+    positive files have pixels of 72.0 by 150 micrometres, and the negative
+    file 72.3 by 150 micrometres.
+
+    The three files are the scan filters of one nano-DESI acquisition, from
+    the study linked above. The positive-mode data of this section is public
+    in a [METASPACE project](https://metaspace2020.org/project/monaghan-2026).
+    The authors shared the negative-mode file for this page.
 
 ??? advanced "Advanced: what such a result holds"
     Each dataset is stored exactly as a conversion of that file alone stores
@@ -180,7 +217,7 @@ no result is written.
     file.
 
     The pixel size and the other root attributes sit per dataset, not at the
-    top of the result. From Python, `thyra.list_datasets("slide.zarr")` lists
+    top of the result. From Python, `thyra.list_datasets("brain.zarr")` lists
     the datasets, and `convert_msi` takes a list of files and a list of ids.
     [Output format](output-format.md#several-datasets-in-one-store) describes
     the layout.
