@@ -2,6 +2,13 @@
 
 <!-- version list -->
 
+## [4.10.0](https://github.com/M4i-Imaging-Mass-Spectrometry/thyra/compare/v4.9.0...v4.10.0) (2026-12-02)
+
+
+### Features
+
+* **waters:** place a scripted-stage run from the line file its script leaves ([#595](https://github.com/M4i-Imaging-Mass-Spectrometry/thyra/issues/595)) ([6e3eecf](https://github.com/M4i-Imaging-Mass-Spectrometry/thyra/commit/6e3eecf22c0112f6a7f0b8933c5d1fdf5dfe11bb)), closes [#585](https://github.com/M4i-Imaging-Mass-Spectrometry/thyra/issues/585)
+
 ## [4.9.0](https://github.com/M4i-Imaging-Mass-Spectrometry/thyra/compare/v4.8.1...v4.9.0) (2026-12-01)
 
 
