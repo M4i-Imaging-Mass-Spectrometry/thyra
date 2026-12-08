@@ -9,6 +9,7 @@ from numpy.typing import NDArray
 from pyimzml.ImzMLParser import ImzMLParser
 
 from ...core.base_extractor import MetadataExtractor
+from ...errors import ConversionRefused
 from ...utils.imzml_coordinate_base import (
     Z_STATES_ATTRIBUTE,
     coordinate_bases,
@@ -21,7 +22,7 @@ from ...utils.imzml_spectrum_terms import (
     stated_representations,
 )
 from ...utils.ms_levels import imzml_left_out
-from ...utils.pyimzml_direct import read_spectrum_mzs_only
+from ...utils.pyimzml_direct import read_spectrum, read_spectrum_mzs_only
 from ..constants import (
     MIXED_POLARITY,
     POLARITY_OF_ACCESSION,
@@ -680,7 +681,7 @@ class ImzMLMetadataExtractor(MetadataExtractor):
 
         # Read first spectrum to get shared m/z axis
         first = kept[0]
-        mzs, _ = self.parser.getspectrum(first)
+        mzs, _ = read_spectrum(self.parser, first)
         n_peaks_per_spectrum = len(mzs)
 
         if n_peaks_per_spectrum == 0:
@@ -812,6 +813,10 @@ class ImzMLMetadataExtractor(MetadataExtractor):
             min_mz, max_mz = _finite_extent(mzs) or (float("inf"), float("-inf"))
             return (min_mz, max_mz, n_peaks)
 
+        except ConversionRefused:
+            # A zlib stream that does not inflate to its declared count
+            # (D96) is a fault of the file, not a spectrum to skip.
+            raise
         except Exception as e:
             logger.debug(f"Failed to read spectrum {idx}: {e}")
             return None

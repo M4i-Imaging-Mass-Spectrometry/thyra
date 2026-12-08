@@ -13,10 +13,12 @@ wrappers (including ``unittest.mock.Mock``, which fabricates any attribute
 asked of it) fall back to the documented ``getspectrum`` API.
 """
 
-from typing import Any
+from typing import Any, Optional, Tuple
 
 import numpy as np
 from numpy.typing import NDArray
+
+from .imzml_compression import decode_zlib_array, encoded_lengths, zlib_group_kinds
 
 
 def has_direct_tables(parser: Any) -> bool:
@@ -36,24 +38,119 @@ def has_direct_tables(parser: Any) -> bool:
     )
 
 
+def _zlib_read(parser: Any, kind: str, idx: int) -> Optional[NDArray[Any]]:
+    """One spectrum's array of ``kind`` decoded from zlib, or None if plain.
+
+    Args:
+        parser: An initialized pyimzml ImzMLParser.
+        kind: ``"m/z"`` or ``"intensity"``.
+        idx: Spectrum index.
+
+    Returns:
+        The values, or None when that array is stored uncompressed.
+    """
+    lengths = encoded_lengths(parser, kind)
+    if lengths is None:
+        return None
+    if kind == "m/z":
+        offset, count, precision = (
+            parser.mzOffsets[idx],
+            parser.mzLengths[idx],
+            parser.mzPrecision,
+        )
+    else:
+        offset, count, precision = (
+            parser.intensityOffsets[idx],
+            parser.intensityLengths[idx],
+            parser.intensityPrecision,
+        )
+    return decode_zlib_array(
+        parser.m,
+        int(offset),
+        int(count),
+        precision,
+        int(lengths[idx]),
+        f"spectrum {idx}'s {kind} array",
+    )
+
+
 def read_mzs_direct(parser: Any, idx: int) -> NDArray[Any]:
     """Read one spectrum's m/z array without touching its intensities.
 
-    Callers must have checked :func:`has_direct_tables` first.
+    Callers must have checked :func:`has_direct_tables` first. A
+    zlib-compressed array is inflated (D96).
 
     Args:
         parser: An initialized pyimzml ImzMLParser.
         idx: Spectrum index.
 
     Returns:
-        The m/z array, exactly as ``getspectrum(idx)[0]`` would return it.
+        The m/z array, exactly as ``getspectrum(idx)[0]`` would return it
+        for an uncompressed file.
     """
     n = int(parser.mzLengths[idx])
     if n <= 0:
         return np.array([], dtype=np.float64)
+    inflated = _zlib_read(parser, "m/z", idx)
+    if inflated is not None:
+        return inflated
     parser.m.seek(parser.mzOffsets[idx])
     data = parser.m.read(n * parser.sizeDict[parser.mzPrecision])
     return np.frombuffer(data, dtype=parser.mzPrecision)
+
+
+def read_intensities_direct(parser: Any, idx: int) -> NDArray[Any]:
+    """Read one spectrum's intensity array without touching its m/z values.
+
+    Callers must have checked :func:`has_direct_tables` first. A
+    zlib-compressed array is inflated (D96).
+
+    Args:
+        parser: An initialized pyimzml ImzMLParser.
+        idx: Spectrum index.
+
+    Returns:
+        The intensity array, exactly as ``getspectrum(idx)[1]`` would
+        return it for an uncompressed file.
+    """
+    inflated = _zlib_read(parser, "intensity", idx)
+    if inflated is not None:
+        return inflated
+    precision = parser.intensityPrecision
+    parser.m.seek(parser.intensityOffsets[idx])
+    data = parser.m.read(parser.intensityLengths[idx] * parser.sizeDict[precision])
+    return np.frombuffer(data, dtype=precision)
+
+
+def has_compressed_arrays(parser: Any) -> bool:
+    """Whether the m/z or the intensity array of this file is zlib-compressed.
+
+    Args:
+        parser: A (possibly duck-typed) ImzML parser.
+
+    Returns:
+        True when ``getspectrum`` would decode deflate bytes as numbers.
+    """
+    return has_direct_tables(parser) and bool(zlib_group_kinds(parser))
+
+
+def read_spectrum(parser: Any, idx: int) -> Tuple[NDArray[Any], NDArray[Any]]:
+    """Read one spectrum's m/z and intensity arrays.
+
+    ``getspectrum`` for an uncompressed file, unchanged; both arrays read
+    here, inflating what is zlib-compressed, otherwise (D96).
+
+    Args:
+        parser: A (possibly duck-typed) ImzML parser.
+        idx: Spectrum index.
+
+    Returns:
+        The (m/z, intensity) arrays as the file stores them.
+    """
+    if not has_compressed_arrays(parser):
+        mzs, intensities = parser.getspectrum(idx)
+        return mzs, intensities
+    return read_mzs_direct(parser, idx), read_intensities_direct(parser, idx)
 
 
 def read_spectrum_mzs_only(parser: Any, idx: int) -> NDArray[Any]:

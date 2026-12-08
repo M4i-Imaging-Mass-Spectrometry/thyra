@@ -435,21 +435,26 @@ class TestOffsetsAgainstTheIbd:
 class TestBinaryArrayDeclarations:
     """Audit #6, #7, #8 and #13 -- what the param groups claim."""
 
-    def test_zlib_compression_is_refused_naming_the_accession(self, temp_dir):
-        """pyimzml 1.5.5 has no decompression path at all.
+    def test_zlib_compression_is_inflated_not_read_as_numbers(self, temp_dir):
+        """pyimzml 1.5.5 has no decompression path at all (D96).
 
-        Ungated, it reads ``IMS:1000103 x itemsize`` raw deflate bytes and
+        It reads ``IMS:1000103 x itemsize`` raw deflate bytes and
         ``np.frombuffer`` turns them into numbers of exactly the declared
-        length, so every one of Thyra's emptiness and length gates passes.
+        length. The reader inflates each array itself instead; the file
+        reads as the values the writer was given.
         """
         path = write_imzml(
             temp_dir,
+            n_peaks=5,
             mz_compression=ZlibCompression(),
             intensity_compression=ZlibCompression(),
         )
-        reader = ImzMLReader(path)
-        with pytest.raises(ConversionRefused, match=r"MS:1000574"):
-            reader._ensure_parser_initialized()
+        with ImzMLReader(path) as reader:
+            spectra = list(reader.iter_spectra())
+        assert len(spectra) == 6
+        for _coords, mzs, intensities in spectra:
+            np.testing.assert_array_equal(mzs, np.linspace(100.0, 500.0, 5))
+            np.testing.assert_array_equal(intensities, np.arange(1.0, 6.0))
 
     def test_two_precision_terms_in_one_group_are_refused(self, temp_dir):
         """Schema-valid, and pyimzml picks between them by dictionary order.

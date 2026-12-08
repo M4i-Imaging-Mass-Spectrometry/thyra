@@ -34,6 +34,7 @@ from ...metadata.constants import (
     ImzMLAccessions,
     polarity_accession,
 )
+from ...utils.imzml_compression import record_encoded_lengths
 from ...utils.imzml_coordinate_base import (
     Z_FROM_GROUP,
     Z_GROUP_ATTRIBUTE,
@@ -176,6 +177,11 @@ def ensure_spectrum_check() -> None:
       byte each (:mod:`thyra.utils.imzml_spectrum_terms`). The spectrum
       type and the instrument follow the converted spectra from these
       (D81).
+    - Each zlib-compressed m/z or intensity array's encoded length
+      (``IMS:1000104``), which pyimzml drops, is recorded per spectrum
+      (:func:`thyra.utils.imzml_compression.record_encoded_lengths`). Only
+      a compressed array is read for it; the reader inflates those arrays
+      itself (D96).
     - A spectrum pyimzml fails on raises :class:`ConversionRefused` that
       names the spectrum and the cause, instead of the ``TypeError``,
       ``ValueError`` or ``AttributeError`` it raised from deep inside its
@@ -245,6 +251,7 @@ def ensure_spectrum_check() -> None:
         record_configuration(
             own, scan.get("instrumentConfigurationRef") if scan is not None else None
         )
+        record_encoded_lengths(self, elem, prefix)
         try:
             original(self, elem, include_spectra_metadata)
         except ConversionRefused:
