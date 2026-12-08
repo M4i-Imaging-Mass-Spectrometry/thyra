@@ -88,8 +88,8 @@ read the data correctly. The message names the problem.
     disk, before it reads a single spectrum. It refuses:
 
     - an `.ibd` shorter than the offsets in the `.imzML` say it should be;
-    - `zlib` compression (`MS:1000574`) on either array, which the reader
-      cannot decompress;
+    - a compression other than `zlib` (`MS:1000574`) on any array, such as
+      MS-Numpress, which the reader cannot decode;
     - a data type with no precision, with two precisions, or with one that
       disagrees with what the reader resolved;
     - 64-bit integer arrays, whose size differs between Windows and Linux;

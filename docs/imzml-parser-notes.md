@@ -441,6 +441,33 @@ converts wrong. So does a later spectrum that states fewer values than it
 stores, which leaves a gap rather than an overlap. Checking either would take
 a second pass over the whole document.
 
+### pyimzml cannot decompress, and drops the encoded length
+
+pyimzml 1.5.5 has no decompression path. For an array stored with zlib
+compression (`MS:1000574`) it reads `IMS:1000103 x itemsize` bytes at the
+offset and decodes them as numbers: the right count, the wrong values. It
+also keeps only `IMS:1000103` of each array and drops `IMS:1000104`, the
+bytes the array occupies, which for a compressed array is the only length
+that says where it ends. TIMSCONVERT compresses with zlib by default.
+
+Thyra reads these arrays itself
+([D96](design-decisions.md#d96-the-imzml-reader-inflates-zlib-compressed-arrays-one-array-at-a-time)):
+
+- **The encoded length is recorded during the parser's own pass**, for each
+  compressed m/z and intensity array (the mobility array's comes with its
+  offsets). A file without a compressed array records nothing.
+- **Each array is inflated when it is read**, one array at a time, so a
+  conversion still streams. The stream must inflate to exactly `IMS:1000103`
+  values at the declared width, end inside its encoded length and use all
+  of it; anything else stops the conversion with the spectrum and the array
+  named. Inflating stops one byte past the expected size.
+- **The byte-range checks use the encoded length** for a compressed array:
+  the `.ibd` extent, the overlap check, and the preview's end-of-file check.
+- **Every other compression is refused by name**: MS-Numpress, truncation,
+  zstd, xz, lz4, and a group that states two compressions. Read as numbers,
+  those bytes give wrong values without an error. So is an array on
+  spectrum 0 that states a compression other than its group's.
+
 ### A document pyimzml cannot read is refused in one line
 
 pyimzml raises whatever its XML parser or its own arithmetic raises, from deep
