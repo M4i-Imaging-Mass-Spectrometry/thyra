@@ -172,8 +172,10 @@ value withholds the mobility: only the summed table is written, with a
 `WARNING`. A processed export
 (per-pixel point cloud, as TIMSCONVERT writes) gets the summed table and the
 mass-mobility heatmap, and with `--mobility-grid` the mobility-resolved table
-too, binned onto the heatmap's channels as for Bruker TDF. A mobility array
-declared with zlib compression is refused like the other two. When the array
+too, binned onto the heatmap's channels as for Bruker TDF. Arrays stored
+with zlib compression, as TIMSCONVERT writes by default, are read; any other
+compression is refused. TIMSCONVERT writes no pixel size, so pass
+`--pixel-size`. When the array
 states 1/K0 in `MS:1002814`, the sibling table also carries each feature's
 collision cross section, `var["ccs"]`, for an assumed charge of 1; see
 [Output Format](output-format.md#collision-cross-section).

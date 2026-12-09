@@ -8217,3 +8217,84 @@ The test is `tests/integration/test_bruker_iprm_pasef_real_data.py`, which
 runs when `THYRA_BRUKER_IPRM_PASEF_DATASET` names one of these runs. The
 measurement is `tests/tools/iprm_pasef_stretches.py`, whose header names
 the data set's files.
+
+## D96. The imzML reader inflates zlib-compressed arrays, one array at a time
+
+**Status:** Implemented (2026-12-08), issue #598 (point 1). Retires the
+refusal of zlib-compressed arrays. Amends D64 and D65: for a compressed
+array, the bytes it occupies are its encoded length.
+
+**Decision.** An imzML binary array stored with zlib compression
+(`MS:1000574`) is read: m/z, intensity and the ion mobility array, in
+continuous and processed mode. Thyra inflates each array when it reads it,
+one array at a time, so a conversion still streams and never holds more
+than one array's bytes. Every other compression is refused by name, with
+one message for every array: MS-Numpress (with or without zlib), the
+truncation encodings, zstd, and the imzML xz, lz4 and zstd terms. So is a
+param group that states two compressions, and an array on spectrum 0 that
+states a compression other than its group's.
+
+**Why.** TIMSCONVERT compresses every array with zlib by default, and
+imzML is the only input of the Galaxy tool, whose help points at
+TIMSCONVERT output. Its default export was refused, which is the first
+thing such a user met. pyimzml 1.5.5 has no decompression path: it reads
+`IMS:1000103 x itemsize` bytes and decodes them as numbers, so the file
+gave the right count of wrong values. That is why the refusal existed, and
+it is why other compressions are now refused too: until now an
+MS-Numpress m/z array, or any compressed mobility array but zlib, was read
+that way without an error.
+
+**How.**
+
+- pyimzml keeps each array's count (`IMS:1000103`) and drops its encoded
+  length (`IMS:1000104`). The per-spectrum hook that already records z and
+  the MS level records the encoded length of each compressed m/z and
+  intensity array during the parser's one pass. A file with no compressed
+  array records nothing and reads exactly as before, through the parser's
+  own `getspectrum`. The mobility array's encoded length already came with
+  its offsets.
+- A compressed array must state its encoded length on every spectrum;
+  without it the array's end in the `.ibd` is not known, so the file is
+  refused.
+- The `.ibd` extent check and the overlap check (D64) take a compressed
+  array's bytes as its encoded length. The preview's end-of-file check
+  (D65) already fell back to the encoded length for a compressed group.
+- The spectrum-0 cross-check of the encoded length against count x width
+  (D64) skips a compressed array. Its place is taken by a stronger check on
+  every read: the stream must inflate to exactly the declared count at the
+  declared width, end inside its encoded length and use all of it.
+  Inflating stops one byte past the expected size, so a wrong count cannot
+  make a read allocate more than one array.
+- A stream that fails those checks stops the conversion with the spectrum
+  and the array named, for m/z and intensity. A mobility array that cannot
+  be read is said once at `WARNING` and the mobility products decline, as
+  D82 already does for any mobility array that cannot be read; the summed
+  table is still written.
+
+**Measured.** A real TIMSCONVERT 2.0.0 export of a timsTOF fleX imaging
+run (TIMS on, 1,465 pixels, processed mode, global pressure
+compensation), exported twice: with the defaults (zlib) and with
+`--compression none`. The `.ibd` is 203 MB and 501 MB. Both converted with
+`--pixel-size 16 --mobility-grid` from the same commit:
+every array of the two stores is identical, in the summed table and in
+the mobility table, the mass-mobility heatmap included. The store-identity
+harness found five differences, all naming which file was read: the two
+`.ibd` files' UUID (`IMS:1000080`) and SHA-1 (`IMS:1000091`), in the root
+attributes and in each table's metadata, and the `.ibd` file in the root
+attributes. On an idle machine the compressed export converted in 20 and
+21 s (two runs), the uncompressed one in 16 s.
+
+**What changes in a store.** An uncompressed file takes the same reads as
+before, so its store does not change (the fixture set compared with main:
+the ten default fixtures, the two mobility fixtures among them, give
+identical stores). A file with
+zlib-compressed arrays, refused before, now converts to the store its
+uncompressed twin gives. A file with any other compression on its m/z or
+intensity array was refused before only when spectrum 0 stated an encoded
+length; it is now always refused. A mobility array under such a
+compression converted with wrong values and is now refused.
+
+**Known limits.** A later spectrum's array that states its own
+compression, other than its group's, is not caught: only spectrum 0 is
+checked, as for precision (D64). The real run measured is in processed
+mode; a continuous zlib export is covered by the unit tests only.

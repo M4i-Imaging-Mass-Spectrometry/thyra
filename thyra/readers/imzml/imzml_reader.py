@@ -2,6 +2,7 @@
 import io
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 from typing import (
     Any,
     Dict,
@@ -48,6 +49,14 @@ from ...metadata.constants import (
     normalize_spectrum_type,
 )
 from ...metadata.extractors.imzml_extractor import ImzMLMetadataExtractor
+from ...utils.imzml_compression import (
+    ENCODED_LENGTH_ACCESSION,
+    NO_COMPRESSION_NAME,
+    compression_terms,
+    decode_zlib_array,
+    encoded_lengths,
+    is_zlib,
+)
 from ...utils.imzml_coordinate_base import (
     Z_GROUP_ATTRIBUTE,
     Z_STATES_ATTRIBUTE,
@@ -55,7 +64,11 @@ from ...utils.imzml_coordinate_base import (
     z_is_stated,
 )
 from ...utils.ms_levels import MS_LEVELS_ATTRIBUTE, imzml_left_out
-from ...utils.pyimzml_direct import read_spectrum_mzs_only
+from ...utils.pyimzml_direct import (
+    read_intensities_direct,
+    read_spectrum,
+    read_spectrum_mzs_only,
+)
 from ._pyimzml_compat import (
     ensure_lenient_cv_param_values,
     ensure_spectrum_check,
@@ -78,13 +91,6 @@ _MZML_NS = "{http://psi.hupo.org/ms/mzml}"
 # occupy once encoded. pyimzml keeps the former and discards the latter.
 _ARRAY_LENGTH_ACCESSION = "IMS:1000103"
 _ENCODED_LENGTH_ACCESSION = "IMS:1000104"
-
-# zlib-compressed binary arrays. The strings "zlib", "decompress", "1000574"
-# and "1000104" appear nowhere in pyimzml 1.5.5's parser, so a compressed array
-# is read as ``IMS:1000103 * itemsize`` raw deflate bytes and handed to
-# ``np.frombuffer``, which returns numbers of the correct count.
-_ZLIB_ACCESSION = "MS:1000574"
-_ZLIB_NAME = "zlib compression"
 
 # Precision characters whose numpy itemsize is not the itemsize pyimzml seeks
 # with. ``SIZE_DICT['l']`` is 8 on every platform, but ``np.dtype('l').itemsize``
@@ -264,6 +270,10 @@ class _FirstArray(NamedTuple):
     """The binary data type terms on the array itself, by the name pyimzml
     would give them; empty when the array leaves precision to its group."""
 
+    compression_names: Tuple[str, ...] = ()
+    """The compression terms on the array itself, by name; empty when the
+    array leaves compression to its group."""
+
 
 def _array_precision_names(node: Any) -> Tuple[str, ...]:
     """The binary data type terms stated on one ``<binaryDataArray>``."""
@@ -279,6 +289,22 @@ def _array_precision_names(node: Any) -> Tuple[str, ...]:
         )
         names.append(str(name))
     return tuple(names)
+
+
+def _array_compression_names(node: Any) -> Tuple[str, ...]:
+    """The compression terms stated on one ``<binaryDataArray>``, by name."""
+    from pyimzml.ontology.ontology import lookup_and_convert_cv_param
+
+    params = []
+    for param in node.findall(f"{_MZML_NS}cvParam"):
+        accession, name, _value, _unit = lookup_and_convert_cv_param(
+            param.get("accession"),
+            param.get("name"),
+            param.get("value"),
+            param.get("unitAccession"),
+        )
+        params.append((name, accession))
+    return tuple(sorted(compression_terms(SimpleNamespace(cv_params=params))))
 
 
 def _first_spectrum_array_lengths(
@@ -323,6 +349,7 @@ def _first_spectrum_array_lengths(
                 _cv_param_int(node, _ARRAY_LENGTH_ACCESSION),
                 _cv_param_int(node, _ENCODED_LENGTH_ACCESSION),
                 _array_precision_names(node),
+                _array_compression_names(node),
             )
         return arrays
     return {}
@@ -407,7 +434,7 @@ def _group_itemsize(header: Any, group_id: str) -> Optional[int]:
     group = groups.get(group_id) if isinstance(groups, dict) else None
     if group is None:
         return None
-    if _ZLIB_ACCESSION in group or _ZLIB_NAME in group:
+    if compression_terms(group) - {NO_COMPRESSION_NAME}:
         # Stored compressed: the bytes it takes are its encoded length,
         # not its count times its width.
         return None
@@ -476,6 +503,10 @@ def _read_spectrum_mzs(parser: Any, idx: int) -> Optional[NDArray[Any]]:
     """
     try:
         mzs = read_spectrum_mzs_only(parser, idx)
+    except ConversionRefused:
+        # A zlib stream that does not inflate to its declared count is a
+        # fault of the file, said once by name, not a spectrum to skip.
+        raise
     except Exception as e:
         logger.warning(f"Error getting spectrum {idx}: {e}")
         return None
@@ -826,12 +857,6 @@ class ImzMLReader(BaseMSIReader):
             # below can account for it like the other two arrays.
             self._mobility = detect_mobility_array(self.parser.metadata)
             if self._mobility is not None:
-                if self._mobility.compressed:
-                    raise ConversionRefused(
-                        f"{imzml_path} declares zlib compression on its ion "
-                        f"mobility array ({self._mobility.array_accession}); "
-                        "compressed binary arrays are not supported"
-                    )
                 logger.info(
                     "imzML carries an ion mobility array: %s (%s), unit %s",
                     self._mobility.array_name,
@@ -923,9 +948,12 @@ class ImzMLReader(BaseMSIReader):
 
         What is refused, in order:
 
-        1. ``MS:1000574 zlib compression`` on either binary array. pyimzml
-           1.5.5 has no decompression path at all, so it would hand raw deflate
-           bytes to ``np.frombuffer`` and get numbers of the declared length.
+        1. A compression other than zlib on either binary array, two
+           compressions in one group, or a zlib array some converted
+           spectrum gives no encoded length. pyimzml 1.5.5 has no
+           decompression path at all, so it would hand compressed bytes to
+           ``np.frombuffer`` and get numbers of the declared length; the
+           reader inflates zlib arrays itself (D96).
         2. A param group declaring no precision term, more than one, or one
            that disagrees with the precision pyimzml resolved -- pyimzml breaks
            ties by dictionary order rather than by the document. Also
@@ -1038,8 +1066,10 @@ class ImzMLReader(BaseMSIReader):
             precision: The precision character pyimzml resolved for it.
 
         Raises:
-            ConversionRefused: If the group is missing, declares zlib
-                compression, declares no precision term or more than one,
+            ConversionRefused: If the group is missing, declares a
+                compression other than zlib (or zlib on an array some
+                spectrum gives no encoded length), declares no precision
+                term or more than one,
                 disagrees with the precision pyimzml resolved, or names a type
                 whose width is platform-dependent.
         """
@@ -1052,14 +1082,22 @@ class ImzMLReader(BaseMSIReader):
                 f"(looked for {group_id!r} among {sorted(map(str, groups))})."
             )
 
-        if _ZLIB_ACCESSION in group or _ZLIB_NAME in group:
-            raise ConversionRefused(
-                f"imzML declares zlib compression ({_ZLIB_ACCESSION}) on its "
-                f"{label} array. pyimzml 1.5.5 has no decompression path: it "
-                f"reads IMS:1000103 x itemsize raw deflate bytes and decodes "
-                f"them as numbers, which succeeds silently at the declared "
-                f"length. Re-export with MS:1000576 no compression."
-            )
+        if is_zlib(group, label):
+            # pyimzml would read IMS:1000103 x itemsize deflate bytes as
+            # numbers; the reader inflates the array itself, from the
+            # encoded length every spectrum must state (D96).
+            lengths = encoded_lengths(parser, label)
+            # Judged on the spectra that are converted: an MSn spectrum
+            # left out beside MS1 (D73) is never read.
+            kept = np.asarray(_kept_indices(parser), dtype=np.int64)
+            missing = kept[lengths[kept] < 0] if lengths is not None else np.array([0])
+            if missing.size:
+                raise ConversionRefused(
+                    f"imzML spectrum {int(missing[0])} states no encoded length "
+                    f"({ENCODED_LENGTH_ACCESSION}) for its zlib-compressed "
+                    f"{label} array ({missing.size:,} spectra affected). Without "
+                    f"it the bytes the array occupies in the .ibd are not known."
+                )
 
         # param_by_name, not the group's own cv_params: declaring the precision
         # in a param group this one *references* is legal, and reading
@@ -1107,7 +1145,9 @@ class ImzMLReader(BaseMSIReader):
         all ~1.9M arrays across bellini, pea and xenium, 0 violations.
 
         Checked on spectrum 0 only. Every spectrum would mean re-reading the
-        whole document.
+        whole document. A zlib-compressed array is not checked here: its
+        encoded length is the size of the stream, and the inflated bytes are
+        checked against the count on every read instead (D96).
 
         Args:
             parser: An initialized ImzML parser.
@@ -1131,13 +1171,19 @@ class ImzMLReader(BaseMSIReader):
             return
 
         self._validate_own_precision(parser, arrays)
+        self._validate_own_compression(parser, arrays)
 
         for label, group_id, precision in _binary_array_specs(parser):
             declared = arrays.get(group_id)
             if declared is None:
                 continue
-            array_length, encoded_length, _names = declared
+            array_length, encoded_length = declared[0], declared[1]
             if array_length is None or encoded_length is None:
+                continue
+            if encoded_lengths(parser, label) is not None:
+                # zlib: the encoded length is the stream's size. The width
+                # is witnessed instead on every read, where the inflated
+                # bytes must be exactly IMS:1000103 x itemsize (D96).
                 continue
             itemsize = _itemsize(parser, label, precision)
             expected = array_length * itemsize
@@ -1203,6 +1249,47 @@ class ImzMLReader(BaseMSIReader):
                 f"State one precision, in the group."
             )
 
+    def _validate_own_compression(
+        self, parser: ImzMLParser, arrays: Dict[Any, _FirstArray]
+    ) -> None:
+        """Refuse an array on spectrum 0 that states another compression.
+
+        The parser and the reader take compression from the param group,
+        as they take precision. An array that states its own compression,
+        other than its group's, would be read the group's way. Checked on
+        spectrum 0 only, like the precision (D64, D96).
+
+        Args:
+            parser: An initialized ImzML parser.
+            arrays: What spectrum 0 states on each array, by group id.
+
+        Raises:
+            ConversionRefused: If an array's own compression term differs
+                from its param group's.
+        """
+        groups = _parsed_metadata(parser).referenceable_param_groups
+        specs = [
+            (label, group_id) for label, group_id, _p in _binary_array_specs(parser)
+        ]
+        if self._mobility is not None:
+            specs.append(("ion mobility", self._mobility.group_id))
+        for label, group_id in specs:
+            declared = arrays.get(group_id)
+            if declared is None or not declared.compression_names:
+                continue
+            own = set(declared.compression_names) - {NO_COMPRESSION_NAME}
+            stated = compression_terms(groups.get(group_id)) - {NO_COMPRESSION_NAME}
+            if own == stated:
+                continue
+            raise ConversionRefused(
+                f"imzML spectrum 0's {label} array states its own compression, "
+                f"{' and '.join(declared.compression_names)}, but its param "
+                f"group {group_id!r} states "
+                f"{' and '.join(sorted(stated)) or NO_COMPRESSION_NAME}. Every "
+                f"{label} array is read the group's way, so this one would "
+                f"decode to wrong values. State one compression, in the group."
+            )
+
     def _validate_offset_arrays(self, arrays: _OffsetArrays) -> None:
         """Check the offset and length arrays for internally impossible values.
 
@@ -1245,6 +1332,55 @@ class ImzMLReader(BaseMSIReader):
                 f"arrays describe the same peaks and must be the same length."
             )
 
+    def _stored_blocks(
+        self, parser: ImzMLParser, arrays: _OffsetArrays
+    ) -> List[Tuple[str, NDArray[np.int64], NDArray[np.int64]]]:
+        """Each array kind's per-spectrum start byte and byte count in the .ibd.
+
+        An uncompressed array occupies its count times its width. A
+        zlib-compressed one occupies its encoded length, ``IMS:1000104``
+        (D96).
+
+        Args:
+            parser: An initialized ImzML parser.
+            arrays: The parser's offsets and lengths, as int64.
+
+        Returns:
+            ``(label, offsets, byte counts)`` for m/z, intensity and, when
+            the file has one, the ion mobility array.
+        """
+        blocks: List[Tuple[str, NDArray[np.int64], NDArray[np.int64]]] = []
+        for label, offsets, counts, precision in (
+            ("m/z", arrays.mz_offsets, arrays.mz_lengths, parser.mzPrecision),
+            (
+                "intensity",
+                arrays.int_offsets,
+                arrays.int_lengths,
+                parser.intensityPrecision,
+            ),
+        ):
+            encoded = encoded_lengths(parser, label)
+            nbytes = (
+                counts * _itemsize(parser, label, precision)
+                if encoded is None
+                else encoded.astype(np.int64)
+            )
+            blocks.append((label, offsets, nbytes))
+        if self._mobility is not None:
+            mob_offsets, mob_lengths, mob_encoded = self._ensure_mobility_offsets()
+            blocks.append(
+                (
+                    "ion mobility",
+                    mob_offsets,
+                    (
+                        mob_encoded
+                        if self._mobility.compressed
+                        else mob_lengths * self._mobility.dtype.itemsize
+                    ),
+                )
+            )
+        return blocks
+
     def _validate_ibd_extent(self, parser: ImzMLParser, arrays: _OffsetArrays) -> None:
         """Check that every declared array lies inside the .ibd.
 
@@ -1260,36 +1396,13 @@ class ImzMLReader(BaseMSIReader):
             return
         ibd_size = self.ibd_path.stat().st_size
 
-        declared = [
-            (
-                "m/z",
-                arrays.mz_offsets,
-                arrays.mz_lengths,
-                _itemsize(parser, "m/z", parser.mzPrecision),
-            ),
-            (
-                "intensity",
-                arrays.int_offsets,
-                arrays.int_lengths,
-                _itemsize(parser, "intensity", parser.intensityPrecision),
-            ),
-        ]
-        if self._mobility is not None:
-            # The third array is subject to the same check; without it a
-            # mobility export always looked like it had trailing bytes.
-            mob_offsets, mob_lengths, _ = self._ensure_mobility_offsets()
-            declared.append(
-                (
-                    "ion mobility",
-                    mob_offsets,
-                    mob_lengths,
-                    self._mobility.dtype.itemsize,
-                )
-            )
+        # The third array is subject to the same check; without it a
+        # mobility export always looked like it had trailing bytes.
+        declared = self._stored_blocks(parser, arrays)
 
         max_end = 0
-        for label, offsets, lengths, itemsize in declared:
-            end = offsets + lengths * itemsize
+        for label, offsets, nbytes in declared:
+            end = offsets + nbytes
             max_end = max(max_end, int(end.max()))
             past = np.flatnonzero(end > ibd_size)
             if past.size:
@@ -1354,28 +1467,7 @@ class ImzMLReader(BaseMSIReader):
         n = int(arrays.mz_offsets.size)
         if n == 0:
             return
-        blocks: List[Tuple[str, NDArray[np.int64], NDArray[np.int64]]] = [
-            (
-                "m/z",
-                arrays.mz_offsets,
-                arrays.mz_lengths * _itemsize(parser, "m/z", parser.mzPrecision),
-            ),
-            (
-                "intensity",
-                arrays.int_offsets,
-                arrays.int_lengths
-                * _itemsize(parser, "intensity", parser.intensityPrecision),
-            ),
-        ]
-        if self._mobility is not None:
-            mob_offsets, mob_lengths, _ = self._ensure_mobility_offsets()
-            blocks.append(
-                (
-                    "ion mobility",
-                    mob_offsets,
-                    mob_lengths * self._mobility.dtype.itemsize,
-                )
-            )
+        blocks = self._stored_blocks(parser, arrays)
 
         starts = np.concatenate([offsets for _l, offsets, _b in blocks])
         ends = starts + np.concatenate([nbytes for _l, _o, nbytes in blocks])
@@ -1701,7 +1793,7 @@ class ImzMLReader(BaseMSIReader):
                         self._continuous_mzs
                     )
                 else:
-                    spectrum_data = parser.getspectrum(_kept_indices(parser)[0])
+                    spectrum_data = read_spectrum(parser, _kept_indices(parser)[0])
                     if spectrum_data is None or len(spectrum_data) < 1:
                         raise ValueError("Could not get first spectrum")
 
@@ -1855,18 +1947,19 @@ class ImzMLReader(BaseMSIReader):
         for both arrays against ~0.5 ms for the intensities alone, paid
         twice per streaming conversion. Here the m/z block is decoded once
         and only the intensity bytes are read per spectrum, with the same
-        seek/read/frombuffer sequence pyimzml itself performs.
+        seek/read/frombuffer sequence pyimzml itself performs. A
+        zlib-compressed array is inflated on the way, the shared m/z block
+        once (D96).
 
         Args:
             parser: An initialized ImzML parser.
             idx: Spectrum index.
 
         Returns:
-            The (m/z, intensity) arrays ``getspectrum`` would give, as
-            float64 (D36).
+            The (m/z, intensity) arrays the file stores, as float64 (D36).
         """
         if not self._continuous_uniform:
-            mzs, intensities = parser.getspectrum(idx)
+            mzs, intensities = read_spectrum(parser, idx)
             return _as_float64(mzs), _as_float64(intensities)
 
         mzs = self._continuous_mzs
@@ -1879,10 +1972,12 @@ class ImzMLReader(BaseMSIReader):
             else:
                 # Widened once, when cached: a cast per spectrum would hand
                 # out a new object each time and lose that identity.
-                mzs, intensities = parser.getspectrum(idx)
+                mzs, intensities = read_spectrum(parser, idx)
                 mzs = self._continuous_mzs = _as_float64(mzs)
                 return mzs, _as_float64(intensities)
 
+        if encoded_lengths(parser, "intensity") is not None:
+            return mzs, _as_float64(read_intensities_direct(parser, idx))
         precision = parser.intensityPrecision
         m = _ibd_handle(parser)
         m.seek(parser.intensityOffsets[idx])
@@ -2126,6 +2221,16 @@ class ImzMLReader(BaseMSIReader):
                 f"mobility array although the file declares one "
                 f"({self._mobility.group_id})"
             )
+        if self._mobility.compressed:
+            unstated = np.flatnonzero((encoded < 0) & (offsets >= 0) & converted)
+            if unstated.size:
+                raise ConversionRefused(
+                    f"imzML spectrum {int(unstated[0])} states no encoded "
+                    f"length ({ENCODED_LENGTH_ACCESSION}) for its "
+                    f"zlib-compressed ion mobility array ({unstated.size:,} "
+                    f"spectra affected). Without it the bytes the array "
+                    f"occupies in the .ibd are not known."
+                )
         mz_lengths = np.fromiter(parser.mzLengths, dtype=np.int64, count=n_spectra)
         mismatch = np.flatnonzero((lengths != mz_lengths) & converted)
         if mismatch.size:
@@ -2140,10 +2245,19 @@ class ImzMLReader(BaseMSIReader):
 
     def _read_mobility_array(self, idx: int) -> NDArray[np.float64]:
         """Decode one spectrum's mobility array from the .ibd."""
-        offsets, lengths, _ = self._ensure_mobility_offsets()
+        offsets, lengths, encoded = self._ensure_mobility_offsets()
         spec = cast(MobilityArraySpec, self._mobility)
         parser = cast(ImzMLParser, self.parser)
         m = _ibd_handle(parser)
+        if spec.compressed:
+            return decode_zlib_array(
+                m,
+                int(offsets[idx]),
+                int(lengths[idx]),
+                spec.dtype,
+                int(encoded[idx]),
+                f"spectrum {idx}'s ion mobility array",
+            ).astype(np.float64, copy=False)
         m.seek(int(offsets[idx]))
         data = m.read(int(lengths[idx]) * spec.dtype.itemsize)
         values = np.frombuffer(data, dtype=spec.dtype)
@@ -2302,7 +2416,7 @@ class ImzMLReader(BaseMSIReader):
             mzs = self._continuous_mzs
         else:
             mzs = self._continuous_mzs = _as_float64(
-                parser.getspectrum(_kept_indices(parser)[0])[0]
+                read_spectrum(parser, _kept_indices(parser)[0])[0]
             )
         mobility = cast(NDArray[np.float64], self._mobility_shared)
         if mzs.size != mobility.size:

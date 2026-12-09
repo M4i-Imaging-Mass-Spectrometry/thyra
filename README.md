@@ -63,7 +63,8 @@ also converts the published example dataset
 
 imzML with a mobility array is read too. In continuous mode, as TIMSImaging
 writes it, the mobility is kept as its own table. In processed mode, as
-TIMSCONVERT writes it, add `--mobility-grid` for that table.
+TIMSCONVERT writes it, add `--mobility-grid` for that table, and
+`--pixel-size`, which TIMSCONVERT does not write.
 
 Thyra reads timsTOF and Waters data on Windows and Linux; everything else
 also works on macOS. Shimadzu support is in development: until then, export

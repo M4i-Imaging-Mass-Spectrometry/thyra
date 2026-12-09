@@ -24,12 +24,12 @@ from numpy.typing import NDArray
 
 from ...core.mobility import MOBILITY_ARRAY_TERMS
 from ...errors import ConversionRefused
+from ...utils.imzml_compression import is_zlib
 
 _MZML_NS = "{http://psi.hupo.org/ms/mzml}"
 _OFFSET_ACCESSION = "IMS:1000102"
 _LENGTH_ACCESSION = "IMS:1000103"
 _ENCODED_LENGTH_ACCESSION = "IMS:1000104"
-_ZLIB_ACCESSION = "MS:1000574"
 
 # Binary data type terms and the numpy dtype each declares. Little-endian,
 # as the imzML specification stores every binary array.
@@ -102,7 +102,6 @@ def detect_mobility_array(metadata: Any) -> Optional[MobilityArraySpec]:
         if hit is None:
             continue
 
-        accessions = {p[1] for p in cv_params if len(p) >= 2}
         dtype = _declared_dtype(str(group_id), cv_params)
         if dtype is None:
             # The writer both tools use declares 64-bit float; a file that
@@ -117,7 +116,9 @@ def detect_mobility_array(metadata: Any) -> Optional[MobilityArraySpec]:
             unit_accession=hit[6] if hit[6] else None,
             unit_name=hit[5] if hit[5] else None,
             dtype=dtype,
-            compressed=_ZLIB_ACCESSION in accessions,
+            # zlib is inflated per read (D96); any other compression is
+            # refused here, by name.
+            compressed=is_zlib(group, "ion mobility"),
         )
     return None
 
