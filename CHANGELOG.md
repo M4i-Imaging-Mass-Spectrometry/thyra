@@ -2,6 +2,13 @@
 
 <!-- version list -->
 
+## [4.11.0](https://github.com/M4i-Imaging-Mass-Spectrometry/thyra/compare/v4.10.0...v4.11.0) (2026-12-09)
+
+
+### Features
+
+* **imzml:** read zlib-compressed binary arrays ([#599](https://github.com/M4i-Imaging-Mass-Spectrometry/thyra/issues/599)) ([c892082](https://github.com/M4i-Imaging-Mass-Spectrometry/thyra/commit/c89208232628a950a04b24a5a076ff601e840ef6))
+
 ## [4.10.0](https://github.com/M4i-Imaging-Mass-Spectrometry/thyra/compare/v4.9.0...v4.10.0) (2026-12-02)
 
 
