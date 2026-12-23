@@ -63,8 +63,9 @@ from ...metadata.schema import (
 )
 from .acquisition_frame import element_transformations
 from .base_spatialdata_converter import BaseSpatialDataConverter
-from .csc_assembly import CscAssembly, index_dtype
+from .csc_assembly import CscAssembly, free_disk_bytes, index_dtype
 from .spectrum_statistics import RowStatistics, statistics_block
+from .spill import BATCH_ENTRIES, RowSpill
 
 logger = logging.getLogger(__name__)
 
@@ -201,6 +202,24 @@ class _TableUnit:
         self.n_cols = int(n_cols)
         #: The per-row statistics, created once the row count is known.
         self.statistics: Optional[RowStatistics] = None
+        #: The rows kept from the first read, when there is to be no second.
+        self.spill: Optional[RowSpill] = None
+
+    def keep_rows(self, spill: RowSpill) -> None:
+        """Keep every counted row in ``spill``, so the source is read once.
+
+        The statistics are then taken as the rows come by, one entry per
+        grid position until :meth:`finish_counting` decides the rows.
+        """
+        self.spill = spill
+        self.statistics = RowStatistics(self.n_grid, self.n_cols)
+
+    def forget_rows(self) -> None:
+        """Drop the rows kept so far; a second read will bring them again."""
+        if self.spill is not None:
+            self.spill.release()
+        self.spill = None
+        self.statistics = None
 
     def count(
         self,
@@ -225,6 +244,9 @@ class _TableUnit:
         self.occupancy[grid] = True
         self.measured[grid] = True
         self.tic.reshape(-1)[grid] += values.sum()
+        if self.spill is not None:
+            self.spill.add(grid, mz_indices, values)
+            self.record_statistics(grid, grid, values)
         if self.acquisition_order is not None:
             if order is None:
                 raise ValueError(
@@ -258,7 +280,10 @@ class _TableUnit:
         self.n_rows = int(self.kept_grid.size)
         self.assembly.n_rows = self.n_rows
         self.assembly.finish_counting()
-        self.statistics = RowStatistics(self.n_rows, self.n_cols)
+        if self.statistics is None:
+            self.statistics = RowStatistics(self.n_rows, self.n_cols)
+        else:
+            self.statistics = self.statistics.of_rows(self.kept_grid)
         n_dropped = self.n_grid - self.n_rows
         if n_dropped:
             # A measured spectrum left empty -- every peak below the
@@ -299,10 +324,20 @@ class _TableUnit:
             raise RuntimeError(f"{self.key}: the row layout is not decided yet")
         return int(self.row_of_grid[grid])
 
+    def place_kept_rows(self) -> None:
+        """Fill the matrix from the rows kept in the first read."""
+        if self.spill is None or self.row_of_grid is None:
+            raise RuntimeError(f"{self.key}: no rows were kept")
+        try:
+            self.spill.fill(self.assembly, self.row_of_grid)
+        finally:
+            self.spill.release()
+            self.spill = None
+
     def record_statistics(
         self, grid: int, row: int, values: NDArray[np.float64]
     ) -> None:
-        """Pass 2: take the statistics of the row about to be scattered.
+        """Take the statistics of a row whose values are in hand.
 
         A repeated position is skipped: its stored row is the sum of
         several spectra and exists only once the assembly merged them, so
@@ -480,6 +515,8 @@ class StreamingSpatialDataConverter(BaseSpatialDataConverter):
         super().__init__(*args, **kwargs)
         #: Each plane's table, once the pre-scan has met the plane.
         self._units_by_plane: Dict[int, _TableUnit] = {}
+        #: Whether pass 1 is keeping its rows, so no second read is needed.
+        self._keeping_rows = False
 
         if use_csc is False:
             raise ConversionRefused(
@@ -817,18 +854,61 @@ class StreamingSpatialDataConverter(BaseSpatialDataConverter):
             yield frame.coords, order, spectrum[0], spectrum[1], frame
 
     def _process_spectra(self, state: ConversionState) -> None:
-        """Run both passes: count, size the arrays, scatter.
+        """Count, size the arrays, fill them.
 
-        Overrides the base's single pass. The pre-scan is light -- the
-        same resampling as the main pass, no disk I/O -- and the 2x CPU
-        it costs is far less than the disk I/O of caching every spectrum
-        between the passes, which is what it replaced.
+        Overrides the base's single pass. The source is read once: pass 1
+        keeps its rows in column-ordered batches (``spill.RowSpill``) and
+        the arrays are filled from those (D97). It is read a second time
+        when sibling tables are fed from the same passes, or when the drive
+        has no room for the batches.
         """
         units: List[_TableUnit] = state.units
         passes = state.passes
 
         logger.info("Step 1/3: Pre-scan (counting entries per column)...")
-        self._count_pass(state)
+        self._keeping_rows = self._reads_once(passes)
+        try:
+            self._count_pass(state)
+            self._size_and_fill(state)
+        finally:
+            for unit in units:
+                if unit.spill is not None:
+                    unit.spill.release()
+
+    @staticmethod
+    def _reads_once(passes: Any) -> bool:
+        """Whether pass 1 keeps its rows, so there is no second read.
+
+        Not when sibling tables are fed from the same passes: their sinks
+        place values in pass 2 as well, and need the frames again (D5).
+        """
+        return passes is None
+
+    def _write_kept_rows(self, units: List[_TableUnit]) -> None:
+        """Move the rows waiting in memory to disk, or stop keeping rows.
+
+        Without room for them and the matrix, the source is read a second
+        time instead, which needs disk for the matrix alone.
+        """
+        spills = [unit.spill for unit in units if unit.spill is not None]
+        needed = sum(spill.bytes_needed() for spill in spills)
+        free = free_disk_bytes(self.siblings.store_path().parent)
+        if free is None or free > needed:
+            for spill in spills:
+                spill.write_batch()
+            return
+        logger.info(
+            "Too little free disk to keep the spectra after the first read; "
+            "the source will be read a second time"
+        )
+        self._keeping_rows = False
+        for unit in units:
+            unit.forget_rows()
+
+    def _size_and_fill(self, state: ConversionState) -> None:
+        """Everything after pass 1: size the arrays, then fill them."""
+        units: List[_TableUnit] = state.units
+        passes = state.passes
         # The pre-scan adds plane tables in the order it meets the planes;
         # the store lists them by plane.
         units.sort(key=lambda unit: -1 if unit.plane is None else unit.plane)
@@ -878,6 +958,13 @@ class StreamingSpatialDataConverter(BaseSpatialDataConverter):
                 # A position measured twice is scattered twice into every
                 # table fed from these passes, not just the summed one.
                 passes.merge_duplicate_rows()
+
+        if self._keeping_rows:
+            logger.info("Step 3/3: Placing the kept spectra in the CSC arrays...")
+            for unit in units:
+                if unit.spill is not None:
+                    unit.place_kept_rows()
+            return
 
         logger.info("Step 3/3: Processing spectra and scattering to CSC...")
         self._scatter_pass(state)
@@ -1091,6 +1178,8 @@ class StreamingSpatialDataConverter(BaseSpatialDataConverter):
         # refusal tells its causes apart by comparing the dropped totals
         # with this one (see _why_nothing_survived).
         n_input_peaks = 0
+        # Entries kept in memory since the last batch went to disk.
+        waiting = 0
         # Empty spectra measured on a plane that has no table yet, by plane:
         # the table may come later, and its log counts them as measured.
         emptied_early: Dict[int, List[int]] = {}
@@ -1132,7 +1221,14 @@ class StreamingSpatialDataConverter(BaseSpatialDataConverter):
                     # never writes -- explicit zeros, out of order, which
                     # scipy reports as a non-canonical matrix.
                     if unit is not None:
+                        if self._keeping_rows and unit.spill is None:
+                            new_folder = self.siblings.new_row_folder
+                            unit.keep_rows(RowSpill(unit.n_cols, new_folder))
                         unit.count(grid, mz_indices, values, order)
+                        waiting += nnz
+                        if self._keeping_rows and waiting >= BATCH_ENTRIES:
+                            self._write_kept_rows(units)
+                            waiting = 0
 
                         # Behind the same check, and for the same reason
                         # the per-table average is taken over rows: the

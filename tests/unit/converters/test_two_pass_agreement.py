@@ -1,8 +1,9 @@
 """What the second pass is allowed to hand the assembly.
 
-Every conversion reads the source twice: pass 1 counts the entries each
-m/z column will hold and records each position's TIC, pass 2 scatters the
-values. Two things were taken on trust.
+A conversion that feeds sibling tables, or has no disk to keep its rows on,
+reads the source twice (D97): pass 1 counts the entries each m/z column will
+hold and records each position's TIC, pass 2 scatters the values. Two things
+were taken on trust.
 
 **A position handed in twice** (issue #241). Two spectra at one pixel were
 written as two ``(row, col)`` entries rather than one holding their sum,
@@ -190,6 +191,15 @@ class TestRepeatedCoordinates:
         )
 
 
+@pytest.fixture
+def two_reads(monkeypatch):
+    """Make the converter read the source a second time."""
+    monkeypatch.setattr(
+        StreamingSpatialDataConverter, "_reads_once", staticmethod(lambda passes: False)
+    )
+
+
+@pytest.mark.usefixtures("two_reads")
 class TestTheSecondPassMustRepeatTheFirst:
     def test_a_scaled_second_pass_is_refused(self, tmp_path):
         store = tmp_path / "scaled.zarr"

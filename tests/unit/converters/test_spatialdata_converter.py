@@ -165,10 +165,16 @@ class TestSpatialDataConverter:
         assert data_structures.shapes == {}
         assert data_structures.images == {}
 
-    def test_a_plane_that_appears_only_in_pass_two_is_refused(self, temp_dir):
+    def test_a_plane_that_appears_only_in_pass_two_is_refused(
+        self, temp_dir, monkeypatch
+    ):
         """Pass 1 met plane 0 only; pass 2 finding plane 1 is a disagreement."""
         from thyra.errors import ConversionRefused
 
+        # The route with a second read (D97).
+        monkeypatch.setattr(
+            SpatialDataConverter, "_reads_once", staticmethod(lambda passes: False)
+        )
         mock_reader = create_mock_reader_with_dimensions((3, 3, 2))
         reads = []
 

@@ -511,6 +511,32 @@ class CscAssembly:
         self._data[destinations] = values
         self._write_pos[columns] += 1
 
+    def place_columns(
+        self,
+        lo: int,
+        hi: int,
+        rows: NDArray[np.int64],
+        values: NDArray[np.float64],
+    ) -> None:
+        """Write whole columns ``lo`` to ``hi`` at once, instead of row by row.
+
+        For rows kept from the first read (``spill.RowSpill``). The entries
+        come column by column, and within a column in the order the rows
+        were counted, which is where :meth:`scatter` would have put them.
+        """
+        if self.indptr is None or self._write_pos is None:
+            raise RuntimeError("place_columns() needs allocate() first")
+        if self._indices is None or self._data is None:
+            raise RuntimeError("place_columns() after release()")
+        start, end = int(self.indptr[lo]), int(self.indptr[hi])
+        if rows.size != end - start:
+            raise RuntimeError(
+                f"{rows.size} entries for columns counted at {end - start}"
+            )
+        self._indices[start:end] = rows
+        self._data[start:end] = values
+        self._write_pos[lo:hi] = self.indptr[lo + 1 : hi + 1]
+
     def matrix(self) -> sparse.csc_matrix:
         """The finished, canonical matrix over the memmaps, without copying them.
 
