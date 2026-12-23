@@ -320,6 +320,33 @@ def _area_outline(area: Dict[str, Any]) -> Optional[List[Tuple[float, float]]]:
     ]
 
 
+def _unique_and_edge_spots(spots: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """The distinct spots, and those of them with a missing neighbour.
+
+    Each spot becomes one integer that sorts by x, then y, so a neighbour is
+    a fixed difference away and is found by binary search. That costs memory
+    in the number of spots, not in the area they are spread over.
+
+    Args:
+        spots: At least one raster position, ``(n, 2)`` integers.
+
+    Returns:
+        ``(unique, edge)``, both ``(n, 2)`` and sorted by x, then y.
+    """
+    low = spots.min(axis=0)
+    # One free value either side of each column, so the neighbour above its
+    # last spot is not mistaken for the first spot of the next column.
+    stride = int(np.ptp(spots[:, 1])) + 3
+    keys = np.unique((spots[:, 0] - low[0]) * stride + (spots[:, 1] - low[1]) + 1)
+    surrounded = np.ones(keys.size, dtype=bool)
+    for step in (stride, -stride, 1, -1):
+        wanted = keys + step
+        found = np.minimum(np.searchsorted(keys, wanted), keys.size - 1)
+        surrounded &= keys[found] == wanted
+    unique = np.c_[keys // stride + low[0], keys % stride - 1 + low[1]]
+    return unique, unique[~surrounded]
+
+
 class _LatticeSearch:
     """The whole-node search behind :func:`fit_raster_lattice`.
 
@@ -370,6 +397,7 @@ class _LatticeSearch:
                     self.exact[region] = Polygon(vertices)
                     self.padded[region] = self.exact[region].buffer(tolerance_px)
         self._nodes: Dict[Tuple[int, Tuple[int, int]], Dict[str, Any]] = {}
+        self._spots: Dict[int, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
 
     def to_px(
         self, node: Tuple[int, int], signs: Tuple[int, int], xs: Any, ys: Any
@@ -393,6 +421,20 @@ class _LatticeSearch:
         gy = (stage[:, 1] - self.ref[1]) / (signs[1] * self.step_y)
         return gx, gy
 
+    def _region_spots(self, region: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """One region's spots: ``(all, unique, edge)``, each ``(n, 2)``.
+
+        They do not depend on the axis signs, so they are worked out once
+        per region. The edge spots are those with a missing neighbour: the
+        first to leave the Area when the node moves, so a cheap first pass
+        over the candidates.
+        """
+        if region not in self._spots:
+            sel = self.regions == region
+            spots = np.c_[self.raster_x[sel], self.raster_y[sel]].astype(np.int64)
+            self._spots[region] = (spots, *_unique_and_edge_spots(spots))
+        return self._spots[region]
+
     def _region_nodes(self, region: int, signs: Tuple[int, int]) -> Dict[str, Any]:
         """One region's Area as a mask of raster offsets, and its spots."""
         key = (region, signs)
@@ -407,20 +449,7 @@ class _LatticeSearch:
         px, py = self.to_px((0, 0), signs, grid_x, grid_y)
         padded = shapely.contains_xy(self.padded[region], px, py)
         exact = shapely.contains_xy(self.exact[region], px, py)
-        sel = self.regions == region
-        spots = np.c_[self.raster_x[sel], self.raster_y[sel]].astype(np.int64)
-        unique = np.unique(spots, axis=0)
-        # Spots with a missing neighbour: the first to leave the Area when
-        # the node moves, so a cheap first pass over the candidates.
-        measured = {(int(x), int(y)) for x, y in unique}
-        edge = [
-            (x, y)
-            for x, y in measured
-            if any(
-                (x + dx, y + dy) not in measured
-                for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1))
-            )
-        ]
+        spots, unique, edge = self._region_spots(region)
         cols = np.flatnonzero(padded.any(axis=0))
         rows = np.flatnonzero(padded.any(axis=1))
         nodes = {
@@ -430,7 +459,7 @@ class _LatticeSearch:
             "n_exact": int(exact.sum()),
             "spots": spots,
             "unique": unique,
-            "edge": np.array(edge, dtype=np.int64).reshape(-1, 2),
+            "edge": edge,
             "inside_x": (int(xs[cols[0]]), int(xs[cols[-1]])) if cols.size else None,
             "inside_y": (int(ys[rows[0]]), int(ys[rows[-1]])) if rows.size else None,
         }
