@@ -28,7 +28,7 @@ def _only_tdf_exists(self: Path) -> bool:
     return _no_mis(self) and not str(self).endswith("analysis.tsf")
 
 
-def _make_reader(file_type: str, **kwargs) -> tuple:
+def _make_reader(file_type: str, library_corrects: bool = True, **kwargs) -> tuple:
     exists = _only_tdf_exists if file_type == "tdf" else _no_mis
     with (
         patch("thyra.readers.bruker.timstof.timstof_reader.DLLManager") as dll_manager,
@@ -43,6 +43,7 @@ def _make_reader(file_type: str, **kwargs) -> tuple:
         sdk = MagicMock()
         sdk_functions.return_value = sdk
         sdk.open_file.return_value = 42
+        sdk.pressure_corrected = library_corrects
         sdk.read_spectrum.return_value = (np.array([100.0]), np.array([1.0]))
         connect.return_value = MagicMock()
         reader = BrukerReader(Path("/fake/bruker.d"), **kwargs)
@@ -146,11 +147,37 @@ class TestTdfWiring:
     def test_the_recalibration_option_reaches_the_sdk(self, option):
         """Issue #518: no test failed when the option stopped reaching it."""
         reader, sdk, _ = _make_reader("tdf", use_recalibrated_state=option)
-        sdk.open_file.assert_called_once_with(str(reader.data_path), option)
+        sdk.open_file.assert_called_once_with(
+            str(reader.data_path), option, correct_pressure=False
+        )
+
+    @pytest.mark.parametrize("library_corrects", [True, False])
+    def test_a_sound_pressure_record_asks_for_the_correction(self, library_corrects):
+        """D97: asked for, then recorded only as far as the library did it."""
+        with patch.object(
+            BrukerReader, "_pressure_divisors", return_value=np.array([1.02, 1.03])
+        ):
+            reader, sdk, _ = _make_reader("tdf", library_corrects=library_corrects)
+        sdk.open_file.assert_called_once_with(
+            str(reader.data_path), True, correct_pressure=True
+        )
+        assert reader._pressure_corrected is library_corrects
+
+    @pytest.mark.parametrize(
+        "file_type, option", [("tdf", False), ("tsf", True)], ids=["off", "tsf"]
+    )
+    def test_the_correction_is_not_asked_for(self, file_type, option):
+        with patch.object(
+            BrukerReader, "_pressure_divisors", return_value=np.array([1.02, 1.03])
+        ):
+            _, sdk, _ = _make_reader(file_type, use_recalibrated_state=option)
+        assert sdk.open_file.call_args.kwargs == {"correct_pressure": False}
 
     def test_the_recalibration_option_defaults_to_on(self):
         reader, sdk, _ = _make_reader("tdf")
-        sdk.open_file.assert_called_once_with(str(reader.data_path), True)
+        sdk.open_file.assert_called_once_with(
+            str(reader.data_path), True, correct_pressure=False
+        )
 
     def test_default_mode_is_the_scan_sum(self):
         # Design decision D1: the instrument's own record is the default,

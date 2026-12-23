@@ -9,15 +9,19 @@ loaded these tests skip rather than fail. Issue #518.
 
 from __future__ import annotations
 
+import logging
 import shutil
 import sqlite3
 from contextlib import closing
+from ctypes import c_char_p, c_uint32, c_uint64
 from pathlib import Path
 from typing import Iterable
 
 import numpy as np
 import pytest
+import spatialdata as sd
 
+from thyra import convert_msi
 from thyra.readers.bruker.timstof.timstof_reader import BrukerReader
 from thyra.utils.bruker_exceptions import SDKError
 
@@ -293,3 +297,279 @@ class TestTheRecordedTimsCalibration:
             assert reader.get_mobility_axis().calibration["n_frame_calibrations"] == 2
         with _open(FIXTURE) as reader:
             assert reader.get_mobility_axis().calibration["n_frame_calibrations"] == 1
+
+
+#: The fixture's reference pressure and factor (``CalibrationInfo``), and the
+#: pressure its frames were given.
+REFERENCE_PRESSURE, PRESSURE_FACTOR, FRAME_PRESSURE = 2.713167, 50.0, 2.7
+
+
+def _compensated(pressure: float) -> float:
+    """What the acquisition software multiplies C6 and C7 by at ``pressure``."""
+    return 1.0 / (1.0 + PRESSURE_FACTOR / 100.0 * (REFERENCE_PRESSURE - pressure))
+
+
+def _library_one_over_k0(
+    data_path: Path, strategy: int, n_scans: int, frame_id: int = 1
+) -> np.ndarray:
+    """1/K0 of a frame as the library compensates it, without a state.
+
+    ``tims_open_v2`` takes the strategy: 0 none, 1 one for the analysis,
+    2 one per frame.
+    """
+    with _open(data_path, use_recalibrated_state=False) as reader:
+        sdk = reader.sdk
+        dll = sdk.dll_manager.dll
+        dll.tims_open_v2.argtypes = [c_char_p, c_uint32, c_uint32]
+        dll.tims_open_v2.restype = c_uint64
+        handle = dll.tims_open_v2(str(data_path).encode("utf-8"), 0, strategy)
+        assert handle
+        try:
+            return sdk.scannum_to_oneoverk0(
+                handle, frame_id, np.arange(n_scans, dtype=np.float64)
+            )
+        finally:
+            dll.tims_close(handle)
+
+
+class TestTheRecordedPressureCompensation:
+    """D97: the block says whether the 1/K0 allow for the tunnel pressure."""
+
+    def _axis(self, data_path: Path, use_recalibrated_state: bool = True):
+        with _open(data_path, use_recalibrated_state) as reader:
+            return reader.get_mobility_axis()
+
+    def test_a_state_that_follows_the_pressure_is_per_frame(self, tmp_path):
+        scale = _compensated(FRAME_PRESSURE)
+        data_path = _copy(
+            tmp_path,
+            [f"UPDATE TimsCalibration SET C6 = C6 * {scale!r}, C7 = C7 * {scale!r}"],
+        )
+
+        axis = self._axis(data_path)
+
+        assert axis.calibration["pressure_compensation"] == "per_frame"
+        np.testing.assert_allclose(
+            axis.values,
+            _library_one_over_k0(data_path, 2, len(axis.values)),
+            rtol=1e-9,
+        )
+
+    def test_without_a_state_there_is_none(self, tmp_path):
+        data_path = _copy(tmp_path)
+
+        axis = self._axis(data_path, use_recalibrated_state=False)
+
+        assert axis.calibration["pressure_compensation"] == "none"
+        np.testing.assert_array_equal(
+            axis.values, _library_one_over_k0(data_path, 0, len(axis.values))
+        )
+        assert not np.allclose(
+            axis.values,
+            _library_one_over_k0(data_path, 2, len(axis.values)),
+            rtol=1e-4,
+        )
+
+    def test_a_state_that_leaves_the_rows_alone_is_none(self):
+        assert self._axis(FIXTURE).calibration["pressure_compensation"] == "none"
+
+    def test_a_state_with_another_mobility_calibration_is_not_named(self, tmp_path):
+        data_path = _copy(tmp_path, ["UPDATE TimsCalibration SET C6 = C6 * 1.02"])
+
+        assert "pressure_compensation" not in self._axis(data_path).calibration
+
+
+class TestAFolderWithoutAState:
+    """D97: the library corrects 1/K0 when no calibration.sqlite does."""
+
+    def _without_state(self, tmp_path: Path, *analysis: str) -> Path:
+        data_path = _copy(tmp_path)
+        (data_path / "calibration.sqlite").unlink()
+        with closing(sqlite3.connect(data_path / "analysis.tdf")) as conn:
+            for statement in analysis:
+                conn.execute(statement)
+            conn.commit()
+        return data_path
+
+    def test_each_frame_is_corrected_for_its_own_pressure(self, tmp_path):
+        data_path = self._without_state(
+            tmp_path, "UPDATE Frames SET Pressure = 2.7 - 0.01 * Id"
+        )
+
+        with _open(data_path) as reader:
+            axis = reader.get_mobility_axis()
+            n_scans = len(axis.values)
+            frames = {
+                frame: reader._frame_mobility_values(frame, axis.values, n_scans)
+                for frame in (1, 6)
+            }
+            lower, upper = reader.get_mobility_value_range()
+
+        assert axis.calibration["pressure_compensation"] == "per_frame"
+        assert axis.calibration["stored_in"] == "analysis.tdf"
+        for frame, values in frames.items():
+            np.testing.assert_array_equal(
+                values, _library_one_over_k0(data_path, 2, n_scans, frame)
+            )
+            np.testing.assert_allclose(
+                values,
+                _library_one_over_k0(data_path, 0, n_scans, frame)
+                / _compensated(2.7 - 0.01 * frame),
+                rtol=1e-12,
+            )
+        assert lower <= frames[1].min() and frames[6].max() <= upper
+
+    def test_the_m_z_do_not_move(self, tmp_path):
+        data_path = self._without_state(tmp_path)
+        np.testing.assert_array_equal(
+            _first_mz(data_path, True), _first_mz(data_path, False)
+        )
+
+    def test_without_the_recalibrated_state_nothing_is_corrected(self, tmp_path):
+        data_path = self._without_state(tmp_path)
+        with _open(data_path, use_recalibrated_state=False) as reader:
+            axis = reader.get_mobility_axis()
+        assert axis.calibration["pressure_compensation"] == "none"
+        np.testing.assert_array_equal(
+            axis.values, _library_one_over_k0(data_path, 0, len(axis.values))
+        )
+
+    @pytest.mark.parametrize(
+        "statement",
+        [
+            "DROP TABLE CalibrationInfo",
+            "DELETE FROM CalibrationInfo "
+            "WHERE KeyName = 'MobilitiyPressureCompensationFactor'",
+            "UPDATE Frames SET Pressure = 0 WHERE Id = 3",
+        ],
+        ids=["no CalibrationInfo", "no factor", "pressure 0"],
+    )
+    def test_an_incomplete_record_opens_uncorrected(
+        self, tmp_path, statement, thyra_logs
+    ):
+        """The library fails, crashes or misreads these when asked to correct."""
+        data_path = self._without_state(tmp_path, statement)
+        with thyra_logs("thyra", logging.WARNING) as records:
+            with _open(data_path) as reader:
+                axis = reader.get_mobility_axis()
+                assert not reader._mobility_calibrated_per_frame()
+        assert axis.calibration["pressure_compensation"] == "none"
+        assert self._said(records) == 1
+
+    @staticmethod
+    def _said(records) -> int:
+        return sum("1/K0 is not corrected" in r.getMessage() for r in records)
+
+    @pytest.mark.parametrize("option", [True, False])
+    def test_nothing_is_said_of_a_sound_record_or_with_the_option_off(
+        self, tmp_path, option, thyra_logs
+    ):
+        broken = () if option else ("UPDATE Frames SET Pressure = 0 WHERE Id = 3",)
+        data_path = self._without_state(tmp_path, *broken)
+        with thyra_logs("thyra", logging.WARNING) as records:
+            with _open(data_path, use_recalibrated_state=option):
+                pass
+        assert self._said(records) == 0
+
+    def test_each_polarity_takes_its_own_reference(self, tmp_path):
+        data_path = self._without_state(
+            tmp_path,
+            "INSERT INTO CalibrationInfo SELECT '-', KeyName, "
+            "CASE KeyName WHEN 'MobilitiyReferencePressure' THEN '2.8' "
+            "ELSE Value END FROM CalibrationInfo WHERE KeyName LIKE 'Mobilitiy%'",
+            "UPDATE Frames SET Polarity = '-' WHERE Id > 3",
+        )
+        with _open(data_path) as reader:
+            axis = reader.get_mobility_axis()
+            negative = reader._frame_mobility_values(6, axis.values, len(axis.values))
+        plain = _library_one_over_k0(data_path, 0, len(axis.values))
+        assert negative / plain == pytest.approx(1.0 + 0.5 * (2.8 - 2.7), rel=1e-12)
+        assert axis.values / plain == pytest.approx(1.0 / _compensated(2.7), rel=1e-12)
+
+    def test_an_applied_state_is_taken_as_it_is(self, tmp_path):
+        """The fixture's state leaves 1/K0 uncorrected, and so must Thyra."""
+        data_path = _copy(tmp_path)
+        with closing(sqlite3.connect(data_path / "analysis.tdf")) as conn:
+            conn.execute("UPDATE Frames SET Pressure = 2.7 - 0.01 * Id")
+            conn.commit()
+        with _open(data_path) as reader:
+            axis = reader.get_mobility_axis()
+            last = reader._frame_mobility_values(6, axis.values, len(axis.values))
+        plain = _library_one_over_k0(data_path, 0, len(axis.values))
+        assert axis.calibration["pressure_compensation"] == "none"
+        np.testing.assert_array_equal(axis.values, plain)
+        np.testing.assert_array_equal(last, plain)
+
+    def test_the_vendor_centroids_do_not_move(self, tmp_path):
+        data_path = self._without_state(tmp_path)
+        spectra = []
+        for option in (True, False):
+            with BrukerReader(
+                data_path,
+                tdf_spectrum="vendor_centroid",
+                use_recalibrated_state=option,
+            ) as reader:
+                spectra.append(reader._read_frame_spectrum(1))
+        for corrected, uncorrected in zip(*spectra):
+            np.testing.assert_array_equal(corrected, uncorrected)
+
+    def test_a_store_moves_in_mobility_only(self, tmp_path):
+        """Grid, heatmap and CCS follow 1/K0; the summed table stays."""
+        data_path = self._without_state(tmp_path)
+        tables = {}
+        for option in (True, False):
+            output = tmp_path / f"{option}.zarr"
+            assert convert_msi(
+                str(data_path),
+                str(output),
+                mobility_grid=True,
+                reader_options={"use_recalibrated_state": option},
+            )
+            tables[option] = sd.read_zarr(output).tables
+        summed, grid = "msi_dataset_z0", "msi_dataset_z0_mobility"
+
+        def _axis(option):
+            return tables[option][summed].uns["mobility_axis"]
+
+        assert _axis(True)["calibration"]["pressure_compensation"] == "per_frame"
+        assert _axis(False)["calibration"]["pressure_compensation"] == "none"
+        corrected, plain = tables[True][summed], tables[False][summed]
+        np.testing.assert_array_equal(corrected.X.toarray(), plain.X.toarray())
+        np.testing.assert_array_equal(corrected.var["mz"], plain.var["mz"])
+
+        # Every frame sits at one pressure, so one factor moves everything.
+        factor = 1.0 / _compensated(FRAME_PRESSURE)
+        for name in ("mobility", "ccs"):
+            np.testing.assert_allclose(
+                tables[True][grid].var[name],
+                tables[False][grid].var[name] * factor,
+                rtol=1e-6,
+            )
+        np.testing.assert_allclose(
+            corrected.uns["mobility_heatmap"]["mobility_edges"],
+            plain.uns["mobility_heatmap"]["mobility_edges"] * factor,
+            rtol=1e-6,
+        )
+
+    def test_a_store_gives_each_pixel_its_own_frame_s_correction(self, tmp_path):
+        """Frames at different pressures, in a written store."""
+        data_path = self._without_state(
+            tmp_path, "UPDATE Frames SET Pressure = 2.7 - 0.03 * Id"
+        )
+        means = {}
+        for option in (True, False):
+            output = tmp_path / f"{option}.zarr"
+            assert convert_msi(
+                str(data_path),
+                str(output),
+                mobility_grid=True,
+                reader_options={"use_recalibrated_state": option},
+            )
+            grid = sd.read_zarr(output).tables["msi_dataset_z0_mobility"]
+            counts = grid.X.toarray()
+            means[option] = counts @ grid.var["mobility"].to_numpy() / counts.sum(1)
+        frames = grid.obs["acquisition_order"].to_numpy()
+        assert sorted(frames) == list(range(1, 7))
+        expected = 1.0 / np.array([_compensated(2.7 - 0.03 * f) for f in frames])
+        # The corrections are 0.015 apart; a mobility channel is a third of that.
+        np.testing.assert_allclose(means[True] / means[False], expected, atol=0.004)

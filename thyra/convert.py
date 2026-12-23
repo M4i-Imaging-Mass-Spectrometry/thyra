@@ -1785,7 +1785,8 @@ def convert_msi(
             - intensity_threshold: float - Minimum intensity
               to include. Default: None (no filtering).
             - use_recalibrated_state: bool - For Bruker data,
-              use active/recalibrated calibration (default True).
+              use active/recalibrated calibration, and correct ion
+              mobility for the tunnel pressure (default True).
             - tdf_spectrum: "scan_sum" | "vendor_centroid" - For Bruker
               TDF (TIMS) data, how a frame's mobility scans are collapsed
               into one spectrum per pixel (default "scan_sum").

@@ -423,6 +423,146 @@ def applied_calibration_state_id(
     return None
 
 
+#: How closely a recalibrated row must follow the pressure formula. On six
+#: real runs (66,183 frames) the largest difference was 2.3e-7; the smallest
+#: compensation any of their frames got was 1.1e-3.
+_PRESSURE_FORMULA_TOLERANCE = 1e-6
+
+#: The ``TimsCalibration`` coefficients the compensation scales. The others
+#: were unchanged on every frame measured.
+_PRESSURE_SCALED_COEFFICIENTS = ("C6", "C7")
+
+#: The largest correction taken for real, as a fraction of 1/K0. The largest
+#: on eight real runs was 0.031; a gauge that read 0 would ask for 1.4.
+_MAX_PRESSURE_CORRECTION = 0.1
+
+#: The ``CalibrationInfo`` keys the compensation needs. "Mobilitiy" is the
+#: vendor's spelling, on every file read.
+_REFERENCE_PRESSURE_KEY = "MobilitiyReferencePressure"
+_PRESSURE_FACTOR_KEY = "MobilitiyPressureCompensationFactor"
+
+
+def rows_follow_pressure(
+    stored: NDArray[np.float64],
+    applied: NDArray[np.float64],
+    divisors: NDArray[np.float64],
+    scaled: NDArray[np.bool_],
+) -> bool:
+    """Whether a recalibrated state's TIMS rows are corrected for pressure.
+
+    A ``calibration.sqlite`` state written by the acquisition software gives
+    every distinct frame pressure a ``TimsCalibration`` row of its own: the
+    analysis database's row with ``C6`` and ``C7`` divided by
+    ``1 + factor / 100 * (reference - pressure)``. Read back through the
+    bundled library, those rows give the 1/K0 of its per-frame pressure
+    compensation.
+
+    Args:
+        stored: The analysis database's coefficients, one row per frame.
+        applied: The state's coefficients, one row per frame.
+        divisors: Each frame's divisor; NaN where the file does not state
+            what it needs.
+        scaled: Which coefficient columns the compensation scales.
+
+    Returns:
+        True when every row follows the formula and the formula moves at
+        least one of them.
+    """
+    if not len(stored) or not np.isfinite(divisors).all():
+        return False
+    expected = np.where(scaled, stored / divisors[:, np.newaxis], stored)
+
+    def _same(rows: NDArray[np.float64]) -> bool:
+        same = np.allclose(
+            rows,
+            expected,
+            rtol=_PRESSURE_FORMULA_TOLERANCE,
+            atol=0.0,
+            equal_nan=True,
+        )
+        return bool(same)
+
+    return _same(applied) and not _same(stored)
+
+
+def read_pressure_divisors(conn: sqlite3.Connection) -> NDArray[np.float64]:
+    """Each frame's pressure divisor, in ``Frames.Id`` order.
+
+    ``1 + factor / 100 * (reference - pressure)``: the library multiplies a
+    frame's 1/K0 by it. NaN for a frame with no pressure, or whose polarity
+    has no reference or factor.
+    """
+    info: Dict[Tuple[str, str], float] = {
+        (str(polarity), str(name)): float(value)
+        for polarity, name, value in conn.execute(
+            "SELECT KeyPolarity, KeyName, Value FROM CalibrationInfo "
+            "WHERE KeyName IN (?, ?)",
+            (_REFERENCE_PRESSURE_KEY, _PRESSURE_FACTOR_KEY),
+        )
+    }
+    nan = float("nan")
+    return np.array(
+        [
+            1.0
+            + info.get((str(polarity), _PRESSURE_FACTOR_KEY), nan)
+            / 100.0
+            * (
+                info.get((str(polarity), _REFERENCE_PRESSURE_KEY), nan)
+                - (nan if pressure is None else float(pressure))
+            )
+            for polarity, pressure in conn.execute(
+                "SELECT Polarity, Pressure FROM Frames ORDER BY Id"
+            )
+        ],
+        dtype=np.float64,
+    )
+
+
+def pressure_record_flaw(divisors: Optional[NDArray[np.float64]]) -> Optional[str]:
+    """Why the library cannot be asked for its per-frame correction, if so.
+
+    Measured with the bundled library on edited copies of a small file: a
+    missing reference, factor or ``CalibrationInfo`` table makes it fail to
+    open the file or crash; a frame with no pressure is left uncorrected
+    between corrected ones; a pressure of 0 moved that frame's 1/K0 by a
+    factor of 2.4. So every frame must have its divisor, and none may move
+    1/K0 by more than :data:`_MAX_PRESSURE_CORRECTION`.
+
+    Args:
+        divisors: Each frame's divisor (:func:`read_pressure_divisors`), or
+            ``None`` when the file could not give any.
+
+    Returns:
+        The flaw in words, or ``None`` for a sound record.
+    """
+    if divisors is None:
+        return "the file has no usable record of the tunnel pressure"
+    unknown = int(np.count_nonzero(~np.isfinite(divisors)))
+    if unknown:
+        return (
+            f"{unknown} of {len(divisors)} frames have no tunnel pressure, "
+            "or no reference to correct it with"
+        )
+    largest = float(np.abs(divisors - 1.0).max()) if len(divisors) else 0.0
+    if largest > _MAX_PRESSURE_CORRECTION:
+        return (
+            f"a recorded tunnel pressure would move 1/K0 by {largest:.0%}, "
+            "which no real correction does"
+        )
+    return None
+
+
+def pressure_correction_is_sound(divisors: Optional[NDArray[np.float64]]) -> bool:
+    """Whether to ask the library for its per-frame correction.
+
+    True for a record without a flaw (:func:`pressure_record_flaw`) that
+    moves at least one frame.
+    """
+    if divisors is None or pressure_record_flaw(divisors) is not None:
+        return False
+    return bool(np.any(divisors != 1.0))
+
+
 def read_calibration_states(
     data_path: Path, use_recalibrated_state: bool = True
 ) -> List[Dict[str, Any]]:
@@ -858,7 +998,9 @@ class BrukerReader(BrukerBaseMSIReader):
                 every index into m/z itself. True (default): it applies the
                 newest state in ``calibration.sqlite``, when there is one.
                 False: it applies the calibration in the analysis database
-                and none of the states.
+                and none of the states. On a TDF, True also corrects 1/K0
+                for each frame's tunnel pressure when no state does, and
+                False leaves it uncorrected.
             progress_callback: Optional callback for progress updates
             region: Region selector for multi-region datasets.
                 None (default): convert all regions (no filtering).
@@ -933,6 +1075,10 @@ class BrukerReader(BrukerBaseMSIReader):
         # Read calibration metadata
         self._calibration_metadata = self._read_calibration_metadata()
 
+        # Whether the library corrects 1/K0 for the tunnel pressure. Without
+        # the library this is what a conversion would ask it for.
+        self._pressure_corrected = self._pressure_is_correctable()
+
         # Initialize SDK + connections.  In metadata-only mode we
         # skip the SDK (no DLL load, no open_file) since all metadata
         # reads come from the sqlite database.
@@ -976,6 +1122,8 @@ class BrukerReader(BrukerBaseMSIReader):
         )
         self._per_frame_mobility: Optional[bool] = None
         self._mobility_value_range: Optional[Tuple[float, float]] = None
+        if not self._metadata_only:
+            self._warn_of_uncorrected_mobility()
         self._fragmentation: Optional[FragmentationSchedule] = None
         self._fragmentation_read: bool = False
         #: Scan ranges of schedule rows the screen left out (#498); any
@@ -1388,7 +1536,12 @@ class BrukerReader(BrukerBaseMSIReader):
 
             # Open the data file
             self.handle = self.sdk.open_file(
-                str(self.data_path), self.use_recalibrated_state
+                str(self.data_path),
+                self.use_recalibrated_state,
+                correct_pressure=self._pressure_corrected,
+            )
+            self._pressure_corrected = (
+                self._pressure_corrected and self.sdk.pressure_corrected
             )
 
             logger.debug(f"Successfully initialized {self.file_type.upper()} SDK")
@@ -2224,8 +2377,9 @@ class BrukerReader(BrukerBaseMSIReader):
     # onto 1/K0 through the TimsCalibration row the library applies to
     # that frame, with 1/K0 decreasing as the scan number grows. Frames
     # can take different rows (a calibration.sqlite state maps each frame
-    # to its own), and then each frame's scans are converted for that
-    # frame (issue #518). Mobility is a
+    # to its own), or share a row the library corrects for each frame's
+    # tunnel pressure (D97), and then each frame's scans are converted for
+    # that frame (issue #518). Mobility is a
     # coordinate on a feature, never on a pixel -- nothing here touches
     # coordinates, and iter_spectra keeps yielding the summed spectrum.
     # ------------------------------------------------------------------
@@ -2241,8 +2395,9 @@ class BrukerReader(BrukerBaseMSIReader):
         ``values[s]`` is the 1/K0 of scan ``s`` of the first frame, from
         the SDK's own calibration (never a linear model: the mapping is
         non-linear by up to 0.3%), for the longest ramp in the file. When
-        every frame takes the same ``TimsCalibration`` row, these are the
-        values of every frame; when frames take rows of their own, each
+        every frame takes the same ``TimsCalibration`` row, uncorrected for
+        pressure, these are the values of every frame; when frames take rows
+        of their own, or each is corrected for its own tunnel pressure, each
         frame's points are converted for that frame instead
         (:meth:`_mobility_calibrated_per_frame`). The declared acquisition
         range and the row applied to the first frame travel with it for
@@ -2319,7 +2474,11 @@ class BrukerReader(BrukerBaseMSIReader):
         different axes recorded the same coefficients (issue #518).
         ``n_frame_calibrations`` counts the rows the frames use between
         them; above 1, each frame's points take that frame's own 1/K0
-        (:meth:`_mobility_calibrated_per_frame`). Coefficients keep their
+        (:meth:`_mobility_calibrated_per_frame`). ``pressure_compensation``
+        says whether the 1/K0 allow for the tunnel pressure
+        (:meth:`_pressure_compensation`). A state's row holds that
+        correction; the analysis database's does not, and is recorded as
+        stored when the library corrects it (D97). Coefficients keep their
         column order (``C0``, ``C1``, ...); a NULL becomes NaN so
         positions are preserved.
         """
@@ -2374,7 +2533,152 @@ class BrukerReader(BrukerBaseMSIReader):
             calibration["stored_in"] = "analysis.tdf"
         if mapping:
             calibration["n_frame_calibrations"] = len(set(mapping.values()))
+        compensation = self._pressure_compensation(mapping)
+        if compensation is not None:
+            calibration["pressure_compensation"] = compensation
         return calibration
+
+    def _pressure_compensation(
+        self, mapping: Dict[int, Tuple[Optional[int], int]]
+    ) -> Optional[str]:
+        """Whether the 1/K0 of this file allow for the tunnel pressure.
+
+        With no recalibrated state applied, ``"per_frame"`` when the library
+        was asked for its own correction (:meth:`_pressure_is_correctable`)
+        and ``"none"`` when it was not. With a state applied its rows decide
+        (:meth:`_state_compensation`). ``None`` when that cannot be told.
+
+        Args:
+            mapping: The row each frame takes
+                (:meth:`_frame_tims_calibrations`).
+        """
+        if not mapping:
+            return None
+        if all(state_id is None for state_id, _ in mapping.values()):
+            return "per_frame" if self._pressure_corrected else "none"
+        try:
+            return self._state_compensation(mapping)
+        except (
+            sqlite3.Error,
+            KeyError,
+            TypeError,
+            ValueError,
+            OverflowError,
+        ) as e:
+            logger.debug(f"Could not tell the pressure compensation: {e}")
+            return None
+
+    def _state_compensation(
+        self, mapping: Dict[int, Tuple[Optional[int], int]]
+    ) -> Optional[str]:
+        """What the applied state's rows do to the analysis database's.
+
+        ``"none"`` when they leave every one as it was, which needs no
+        pressure; ``"per_frame"`` when they follow each frame's pressure
+        (:func:`rows_follow_pressure`); ``None`` for anything else, such as
+        a new mobility calibration.
+        """
+        conn = self._database()
+        names = [
+            str(column[1])
+            for column in conn.execute("PRAGMA table_info(TimsCalibration)")
+            if str(column[1])[:1] == "C" and str(column[1])[1:].isdigit()
+        ]
+        # The names are the database's own column names, C0, C1, ...
+        query = f"SELECT Id, ModelType, {', '.join(names)} FROM TimsCalibration"  # nosec B608
+        stored = {int(row[0]): row[1:] for row in conn.execute(query)}
+        state_id = next(iter(mapping.values()))[0]
+        with closing(open_read_only(self.data_path / "calibration.sqlite")) as cal:
+            applied = {
+                int(row[0]): row[1:]
+                for row in cal.execute(
+                    f"{query} WHERE CalibrationState = ?", (state_id,)
+                )
+            }
+        frames = conn.execute(
+            "SELECT Id, TimsCalibration FROM Frames ORDER BY Id"
+        ).fetchall()
+        before = np.array([stored[int(row)] for _, row in frames], dtype=np.float64)
+        after = np.array(
+            [applied[mapping[int(frame)][1]] for frame, _ in frames], dtype=np.float64
+        )
+        if np.array_equal(before, after, equal_nan=True):
+            return "none"
+        scaled = np.array(
+            [False, *(name in _PRESSURE_SCALED_COEFFICIENTS for name in names)]
+        )
+        divisors = self._pressure_divisors()
+        if divisors is not None and rows_follow_pressure(
+            before, after, divisors, scaled
+        ):
+            return "per_frame"
+        return None
+
+    #: Whether the library was asked to correct 1/K0 for the tunnel pressure.
+    _pressure_corrected: bool = False
+
+    def _pressure_divisors(self) -> Optional[NDArray[np.float64]]:
+        """What the pressure compensation divides by, per frame in ``Id`` order.
+
+        From the frame's own pressure and the reference its polarity has in
+        ``CalibrationInfo``; NaN for a frame that lacks either. ``None``
+        when the file does not hold them at all. Read once, on a connection
+        of its own: the answer is needed before the library opens the file.
+        """
+        if not hasattr(self, "_pressure_divisors_read"):
+            self._pressure_divisors_read: Optional[NDArray[np.float64]] = None
+            try:
+                with closing(open_read_only(self.db_path)) as conn:
+                    self._pressure_divisors_read = read_pressure_divisors(conn)
+            except (
+                sqlite3.Error,
+                OSError,
+                TypeError,
+                ValueError,
+                OverflowError,
+            ) as e:
+                logger.debug(f"Could not read the tunnel pressures: {e}")
+        return self._pressure_divisors_read
+
+    def _pressure_is_correctable(self) -> bool:
+        """Whether to ask the library to correct 1/K0 for the tunnel pressure.
+
+        Only with ``use_recalibrated_state``, and only when every frame has
+        a usable pressure and its polarity a reference
+        (:func:`pressure_correction_is_sound`). The answer needs no library,
+        so a ``metadata_only`` reader describes what a conversion does.
+        """
+        if self.file_type != "tdf" or not self.use_recalibrated_state:
+            return False
+        return pressure_correction_is_sound(self._pressure_divisors())
+
+    def _warn_of_uncorrected_mobility(self) -> None:
+        """Say why 1/K0 stays uncorrected when the pressure record is flawed.
+
+        Silent when a state is applied (its rows are taken as they are) and
+        when the option turned the correction off.
+        """
+        if self.file_type != "tdf" or not self.use_recalibrated_state:
+            return
+        states = {state_id for state_id, _ in self._frame_tims_calibrations().values()}
+        flaw = pressure_record_flaw(self._pressure_divisors())
+        if states == {None} and flaw is not None:
+            logger.warning(
+                f"1/K0 is not corrected for the TIMS tunnel pressure: {flaw}. It "
+                "can differ by a few percent from the 1/K0 of a corrected run."
+            )
+
+    def _frames_corrected_apart(self) -> bool:
+        """Whether the library corrects frames of one row by different amounts.
+
+        Never with a state applied: the library then takes the state's rows
+        as they are, whatever correction it was asked for.
+        """
+        states = {state_id for state_id, _ in self._frame_tims_calibrations().values()}
+        if not self._pressure_corrected or states != {None}:
+            return False
+        divisors = self._pressure_divisors()
+        return divisors is not None and bool(np.ptp(divisors) > 0.0)
 
     def _frame_tims_calibrations(self) -> Dict[int, Tuple[Optional[int], int]]:
         """``frame id -> (state id, TimsCalibration Id)`` the library applies.
@@ -2418,7 +2722,11 @@ class BrukerReader(BrukerBaseMSIReader):
         return mapping
 
     def _mobility_calibrated_per_frame(self) -> bool:
-        """Whether the frames take more than one TIMS calibration row.
+        """Whether 1/K0 differs between frames at one scan number.
+
+        It does when the frames take more than one TIMS calibration row, or
+        when they share one and the library corrects each for its own tunnel
+        pressure (:meth:`_frames_corrected_apart`).
 
         Then each frame's scans are turned into 1/K0 by the library for
         that frame, as its m/z already are, rather than through the axis
@@ -2426,7 +2734,8 @@ class BrukerReader(BrukerBaseMSIReader):
         ``calibration.sqlite`` state of a MALDI timsTOF run maps its frames
         to hundreds of rows, and on one 713-frame run a frame's 1/K0 sat
         up to 9e-4 (about three scans) from the first frame's. With one
-        row, every frame's 1/K0 equals the axis, which is then used as is.
+        row and no such correction, every frame's 1/K0 equals the axis,
+        which is then used as is.
 
         Also True when which rows the frames take cannot be told: the
         library applied a state Thyra could not identify, or the mapping
@@ -2440,6 +2749,7 @@ class BrukerReader(BrukerBaseMSIReader):
                 len(set(mapping.values())) > 1
                 or not getattr(self, "_applied_calibration_known", True)
                 or getattr(self, "_tims_calibration_map_unread", False)
+                or self._frames_corrected_apart()
             )
             self._per_frame_mobility = flag
         return flag
@@ -2449,9 +2759,9 @@ class BrukerReader(BrukerBaseMSIReader):
     ) -> NDArray[np.float64]:
         """The 1/K0 of each scan of ``frame_id``: its own when frames differ.
 
-        ``values`` (the axis) when every frame takes the same calibration
-        row; otherwise the library's conversion for this frame, over the
-        same ``n_axis`` scans.
+        ``values`` (the axis) when 1/K0 is the same in every frame
+        (:meth:`_mobility_calibrated_per_frame`); otherwise the library's
+        conversion for this frame, over the same ``n_axis`` scans.
         """
         if not self._mobility_calibrated_per_frame():
             return values
@@ -2463,10 +2773,10 @@ class BrukerReader(BrukerBaseMSIReader):
     def get_mobility_value_range(self) -> Optional[Tuple[float, float]]:
         """The 1/K0 the points can take, over every frame's own calibration.
 
-        The axis values when the frames share one TIMS calibration row.
-        When they do not, a frame's ramp sits a few scans off the first
-        frame's, so the range is widened to the first and last scan of
-        every frame read, each frame's own last scan (``NumScans - 1``):
+        The axis values when 1/K0 is the same in every frame
+        (:meth:`_mobility_calibrated_per_frame`). When it is not, a frame's
+        ramp sits a little off the first frame's, so the range is widened to
+        the first and last scan of every frame read, each frame's own last scan (``NumScans - 1``):
         the library extrapolates past a frame's ramp, to below zero at
         twice its length. 1/K0 is monotonic in the scan number, so the two
         ends bound the frame. The heatmap and the grid then bin no frame's

@@ -1360,7 +1360,8 @@ class GroupedCommand(click.Command):
 @click.option(
     "--use-recalibrated/--no-recalibrated",
     default=True,
-    help="Use recalibrated state (default: True)",
+    help="Bruker timsTOF: use the recalibrated state and correct ion mobility "
+    "for the tunnel pressure (default: True)",
 )
 @click.option(
     "--interactive-calibration",

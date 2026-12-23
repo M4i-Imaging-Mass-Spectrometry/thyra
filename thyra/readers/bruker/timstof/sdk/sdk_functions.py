@@ -114,6 +114,10 @@ _TDF_CONVERSIONS = (
     "tims_scannum_to_voltage",
 )
 
+#: ``tims_open_v2``'s pressure compensation strategy: 0 none, 1 one for the
+#: whole analysis, 2 one per frame.
+_PER_FRAME_PRESSURE = 2
+
 # The library's name prefix for each file type: ``tsf_open``, ``tims_open``.
 _OPEN_PREFIX = {"tsf": "tsf_", "tdf": "tims_"}
 
@@ -151,6 +155,9 @@ class SDKFunctions:
                 f"got {tdf_spectrum!r}"
             )
         self.dll_manager = dll_manager
+        #: Whether the open file's 1/K0 were asked of the library corrected
+        #: for each frame's tunnel pressure, and it agreed.
+        self.pressure_corrected = False
         self.file_type = file_type.lower()
         self.tdf_spectrum = tdf_spectrum
         self._has_centroid_extraction = False
@@ -206,6 +213,10 @@ class SDKFunctions:
         # TDF open/close functions
         dll.tims_open.argtypes = [c_char_p, c_uint32]
         dll.tims_open.restype = c_uint64
+        open_v2 = getattr(dll, "tims_open_v2", None)
+        if open_v2 is not None:
+            open_v2.argtypes = [c_char_p, c_uint32, c_uint32]
+            open_v2.restype = c_uint64
 
         dll.tims_close.argtypes = [c_uint64]
         dll.tims_close.restype = None
@@ -274,12 +285,23 @@ class SDKFunctions:
             )
             self.tdf_spectrum = "scan_sum"
 
-    def open_file(self, file_path: str, use_recalibrated: bool = False) -> int:
+    def open_file(
+        self,
+        file_path: str,
+        use_recalibrated: bool = False,
+        correct_pressure: bool = False,
+    ) -> int:
         """Open a Bruker data file.
 
         Args:
             file_path: Path to the data directory
             use_recalibrated: Whether to use recalibrated data
+            correct_pressure: Whether the library corrects each frame's 1/K0
+                for its tunnel pressure (TDF only). It changes nothing in a
+                file whose recalibrated state is applied, and no m/z. Ask
+                only for a file whose pressures and references are complete:
+                on others the library fails to open the file, or crashes
+                (D97). ``pressure_corrected`` says what was delivered.
 
         Returns:
             File handle for subsequent operations
@@ -294,8 +316,10 @@ class SDKFunctions:
                 file_path.encode("utf-8"), 1 if use_recalibrated else 0
             )
         else:  # tdf
-            handle = dll.tims_open(
-                file_path.encode("utf-8"), 1 if use_recalibrated else 0
+            handle = self._open_tdf(
+                file_path.encode("utf-8"),
+                1 if use_recalibrated else 0,
+                correct_pressure,
             )
 
         if handle == 0:
@@ -306,6 +330,29 @@ class SDKFunctions:
             f"Opened {self.file_type.upper()} file: {file_path} (handle: {handle})"
         )
         return int(handle)
+
+    def _open_tdf(self, path: bytes, recalibrated: int, correct_pressure: bool) -> int:
+        """``tims_open``, or ``tims_open_v2`` with the per-frame correction.
+
+        A library without ``tims_open_v2``, or one that refuses the file
+        with it, opens the file uncorrected and a ``WARNING`` says so.
+        """
+        dll = self.dll_manager.dll
+        self.pressure_corrected = False
+        if correct_pressure:
+            open_v2 = getattr(dll, "tims_open_v2", None)
+            if open_v2 is not None:
+                handle = open_v2(path, recalibrated, _PER_FRAME_PRESSURE)
+                if handle:
+                    self.pressure_corrected = True
+                    return int(handle)
+        plain_handle = int(dll.tims_open(path, recalibrated))
+        if correct_pressure and plain_handle:
+            logger.warning(
+                "Bruker's library did not correct 1/K0 for the tunnel pressure; "
+                "the values are kept uncorrected"
+            )
+        return plain_handle
 
     def has_recalibrated_state(self, handle: int) -> Optional[bool]:
         """Whether the library applies a ``calibration.sqlite`` state to ``handle``.
@@ -752,9 +799,9 @@ class SDKFunctions:
     ) -> NDArray[np.float64]:
         """Convert TIMS scan numbers of a frame to 1/K0 (V s cm^-2).
 
-        Scan numbers may be fractional. On MALDI imaging acquisitions the
-        calibration is one row per file, so the result is the same for
-        every frame; it is still per-frame in the SDK's contract.
+        Scan numbers may be fractional. The result is that frame's: frames
+        can take calibration rows of their own, and the library can correct
+        each for its tunnel pressure (:meth:`open_file`).
         """
         return self._convert(
             "tims_scannum_to_oneoverk0", handle, frame_id, scan_numbers

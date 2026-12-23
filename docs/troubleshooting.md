@@ -126,7 +126,8 @@ out what went wrong: delete it when you no longer need it.
 
 Bruker's library writes small temporary files into the `.d` folder while it
 runs. Copy the `.d` to a folder you can write to, then convert the copy.
-If the message names `calibration.sqlite`, `--no-recalibrated` also works.
+If the message names `calibration.sqlite`, `--no-recalibrated` also works,
+but skips the mobility correction.
 
 ??? advanced "Advanced: The -shm and -wal files"
     The library opens databases in WAL mode in place, and makes a `-shm` and

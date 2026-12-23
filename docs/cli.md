@@ -447,7 +447,7 @@ and is here because continuous-mode Bruker data is what usually needs it.
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--use-recalibrated / --no-recalibrated` | enabled | Apply the newest calibration state in `calibration.sqlite` that maps the acquisition's frames, TSF and TDF alike; off, the analysis database's own calibration. timsTOF only |
+| `--use-recalibrated / --no-recalibrated` | enabled | Apply the newest calibration state in `calibration.sqlite` that maps the acquisition's frames, TSF and TDF alike; off, the analysis database's own calibration. On a TDF without such a state, also correct 1/K0 for the tunnel pressure; off, 1/K0 stays uncorrected. timsTOF only |
 | `--interactive-calibration` | off | Display available calibration states, and the one the conversion applies. timsTOF and solariX |
 | `--intensity-threshold FLOAT` | none | Minimum intensity filter. **Every format** |
 | `--tdf-spectrum {scan_sum,vendor_centroid}` | `scan_sum` | How a TDF (TIMS) frame's mobility scans collapse into one spectrum per pixel. Bruker TDF only; ignored, and named, on a TSF file |
@@ -455,7 +455,7 @@ and is here because continuous-mode Bruker data is what usually needs it.
 ### Examples
 
 ```bash
-# Use raw (non-recalibrated) m/z values
+# Use raw (non-recalibrated) m/z and ion mobility values
 thyra data.d output.zarr --no-recalibrated
 
 # List the calibration states the file carries. Display only: it cannot

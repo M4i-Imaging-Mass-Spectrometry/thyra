@@ -175,7 +175,10 @@ mass-mobility heatmap, and with `--mobility-grid` the mobility-resolved table
 too, binned onto the heatmap's channels as for Bruker TDF. Arrays stored
 with zlib compression, as TIMSCONVERT writes by default, are read; any other
 compression is refused. TIMSCONVERT writes no pixel size, so pass
-`--pixel-size`. When the array
+`--pixel-size`. It corrects 1/K0 for the tunnel pressure by default, with
+one value for the whole run. A conversion of the `.d` corrects each frame, so
+the two can differ slightly; see "1/K0 and pressure" under Bruker timsTOF.
+Thyra keeps the 1/K0 of an imzML as written. When the array
 states 1/K0 in `MS:1002814`, the sibling table also carries each feature's
 collision cross section, `var["ccs"]`, for an assumed charge of 1; see
 [Output Format](output-format.md#collision-cross-section).
@@ -201,7 +204,8 @@ next clean conversion. So a conversion needs to be able to write to the `.d`
 folder: when such a database is in WAL mode and the folder cannot be written,
 Thyra refuses before the library opens it, in one line naming the database.
 Copy the `.d` somewhere writable, or, when only `calibration.sqlite` is named,
-pass `--no-recalibrated`. `thyra metadata` opens no library and writes nothing.
+pass `--no-recalibrated` (ion mobility is then not corrected for pressure).
+`thyra metadata` opens no library and writes nothing.
 
 Not every `.d` is an image. The tables that give a frame a raster position,
 `MaldiFrameInfo` and `MaldiFrameLaserInfo`, are absent from a run that imaged
@@ -237,7 +241,7 @@ mobility range and ramp length are recorded in
 mobility spectrum from one that never had a mobility dimension.
 
 The mobility dimension itself is not thrown away. The summed table carries
-`uns["mobility_axis"]` -- the 1/K0 of every scan from the vendor calibration,
+`uns["mobility_axis"]` -- the 1/K0 of every scan of the first frame from the vendor calibration,
 the declared range and the `TimsCalibration` row the library applied -- and `uns["mobility_heatmap"]`,
 the dataset's mean mass-mobility frame (about 4,000 m/z bins by 256 mobility
 channels) accumulated from the raw scan read of every frame. The heatmap is
@@ -249,6 +253,20 @@ stored mean spectrum; under `vendor_centroid` the two differ by what the
 centroid discards. See [Output Format](output-format.md#ion-mobility). A TSF
 file has no mobility dimension and gets none of this: `--tdf-spectrum` and
 the mobility grid options are ignored on it, and named in the log.
+
+**1/K0 and pressure.** 1/K0 shifts with the gas pressure in the TIMS tunnel.
+Thyra gives every frame's 1/K0 corrected for its own pressure. When the folder
+holds a `calibration.sqlite` with a state for the run, the correction is
+usually in it already. Without one, Bruker's library makes the correction. It
+needs a pressure for every frame and the reference pressure of the instrument's
+calibration, which older files may lack; 1/K0 then stays uncorrected, and a
+`WARNING` says why.
+`--no-recalibrated` also leaves it uncorrected. On the runs measured the
+correction is up to 3 %, and collision cross sections move with it. m/z does
+not. The store says what it holds, in
+`uns["mobility_axis"]["calibration"]["pressure_compensation"]`: `"per_frame"`
+or `"none"`, or no entry when the file does not settle it. Check it before
+comparing 1/K0 between runs.
 
 **`--mobility-grid` writes the mobility-resolved table.** A TDF pixel is its
 own point cloud, so there is no feature list shared across pixels to write
