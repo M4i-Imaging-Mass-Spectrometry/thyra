@@ -219,6 +219,13 @@ this input, so a caller can show the default before the user commits to it.
 `tof_law` is the `(A, B)` width-law pair the instrument declares, or `None`.
 Pass one pair as `tof_a`/`tof_b` to every conversion that should share a
 `tof` axis.
+`spectrum_representation` (`"profile"` or `"centroid"`) and `analyzer` are what
+a conversion records in `msi_metadata.ms_analysis`. Each is `None` where the
+conversion leaves it out, which includes a representation Thyra only guessed.
+For an imzML, both follow the first spectrum, while a conversion follows every
+spectrum it converts. The two can differ in a file that mixes kinds of spectra.
+`width_at_mz` is the `(width_da, reference_mz)` bin width a resampling
+conversion uses when you send no axis settings.
 `has_escdat_folder` reports whether `<path>/EscDat/` exists, which is how a
 downstream tool decides whether EscDat-derived registration is available.
 
