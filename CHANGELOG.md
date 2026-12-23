@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## [4.12.0](https://github.com/M4i-Imaging-Mass-Spectrometry/thyra/compare/v4.11.0...v4.12.0) (2026-12-23)
+
+
+### Features
+
+* **bruker:** correct timsTOF 1/K0 for the tunnel pressure without a state ([#605](https://github.com/M4i-Imaging-Mass-Spectrometry/thyra/issues/605)) ([85eed8e](https://github.com/M4i-Imaging-Mass-Spectrometry/thyra/commit/85eed8ee5b008c03439b32c8848e777ae71f328f))
+* **preview:** return the representation, analyser and default bin width ([#602](https://github.com/M4i-Imaging-Mass-Spectrometry/thyra/issues/602)) ([b9cdb4a](https://github.com/M4i-Imaging-Mass-Spectrometry/thyra/commit/b9cdb4ae939cc4b8a24906dd8dbe7701b787cbaf))
+
+
+### Bug Fixes
+
+* **waters:** say when a run records no stage positions ([#601](https://github.com/M4i-Imaging-Mass-Spectrometry/thyra/issues/601)) ([365dfd4](https://github.com/M4i-Imaging-Mass-Spectrometry/thyra/commit/365dfd445299f261309cbe7197f977fd74575ad2))
+
 ## [4.11.0](https://github.com/M4i-Imaging-Mass-Spectrometry/thyra/compare/v4.10.0...v4.11.0) (2026-12-09)
 
 
