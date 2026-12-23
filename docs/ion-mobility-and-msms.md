@@ -1,7 +1,7 @@
 # Ion mobility and MS/MS
 
 Some instruments measure more than m/z. A Bruker timsTOF or a Waters Synapt
-or Cyclic IMS can also separate ions by their ion mobility. A timsTOF can break selected
+or Cyclic IMS can also separate ions by their ion mobility. Some can break selected
 ions into fragments (MS/MS). Thyra keeps both, next to the usual spectra.
 
 ## Which data has them
@@ -15,8 +15,8 @@ ions into fragments (MS/MS). Thyra keeps both, next to the usual spectra.
 | Waters Synapt `.raw` folder, with ion mobility on | ion mobility (drift time) |
 | Waters Cyclic IMS `.raw` folder | ion mobility (drift time) |
 
-You do not need to switch anything on. Thyra finds the mobility and the
-MS/MS data by itself.
+Thyra finds both by itself. A Waters run with only MS/MS gives fragment
+spectra and the selected ion, but no MS/MS table.
 
 ## What you get
 

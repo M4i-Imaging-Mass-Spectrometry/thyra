@@ -375,11 +375,11 @@ class TestTheGrid:
         assert grid.position_source["file"] == FILE_NAME
         assert grid.pixel_size_source == ("stage script file", "stage script file")
 
-    def test_without_the_file_the_run_is_refused_as_before(self):
+    def test_without_the_file_the_run_is_refused(self):
         with pytest.raises(ConversionRefused) as refused:
             _grid(_one_position_run())
 
-        assert "same stage position" in str(refused.value)
+        assert "records no stage positions" in str(refused.value)
         assert "line file" not in str(refused.value)
 
     def test_a_file_that_was_not_used_is_named_in_the_refusal(self):
@@ -389,7 +389,7 @@ class TestTheGrid:
             _grid(_one_position_run(), unusable)
 
         message = str(refused.value)
-        assert "same stage position" in message
+        assert "records no stage positions" in message
         assert FILE_NAME in message
         assert "rows 3 and 4 are 1 and -1" in message
 
@@ -585,12 +585,10 @@ class TestTheReader:
         )
         reader.close()
 
-    def test_without_the_file_it_is_refused_as_before(
-        self, mock_ml_cls, mock_waters_data
-    ):
+    def test_without_the_file_it_is_refused(self, mock_ml_cls, mock_waters_data):
         reader = _open(mock_ml_cls, mock_waters_data)
 
-        with pytest.raises(ConversionRefused, match="same stage position"):
+        with pytest.raises(ConversionRefused, match="records no stage positions"):
             reader._ensure_initialized()
 
     def test_a_file_that_cannot_be_used_is_named(self, mock_ml_cls, mock_waters_data):
