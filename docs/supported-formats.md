@@ -429,6 +429,10 @@ taken while the stage flew back to the next line get no pixel. This needs a run 
 function and exactly one such file. Without the file, or with one Thyra
 cannot use, the run is refused and the message says why.
 
+**Runs without positions.** A run whose every scan reports 0, 0 records no
+stage positions. A run whose scans all share any other position is a spot.
+If no line file places the scans, Thyra refuses both and says which it is.
+
 The fitted origin, the smallest stage reading on each axis in micrometres,
 is where pixel 0 sits. It is stored as `stage_offset_um` and is the
 translation of the `"acquisition"` coordinate system, so two runs of one

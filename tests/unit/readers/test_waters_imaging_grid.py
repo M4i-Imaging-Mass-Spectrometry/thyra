@@ -236,6 +236,70 @@ class TestBuildImagingGrid:
         with pytest.raises(ConversionRefused, match="same stage position"):
             build_imaging_grid(mock_ml, "handle", func_types)
 
+    def test_a_spot_at_a_real_position_is_called_a_spot(self):
+        """A real spot reports where it is, so the message can say so."""
+        positions = [(0, scan, -34.2, -6.76) for scan in range(3)]
+        mock_ml = self._setup_mock_ml(positions)
+
+        with pytest.raises(ConversionRefused) as refused:
+            build_imaging_grid(mock_ml, "handle", {0: FunctionType.MS})
+
+        assert str(refused.value) == (
+            "Every positioned scan reports the same stage position "
+            "(x=-34200.0 um, y=-6760.0 um), so this acquisition has a single "
+            "pixel: 3 positioned scans in 3 total. A one-pixel raster with a "
+            "0.0 um pitch is a spot, calibration or tuning acquisition, not an "
+            "image -- Thyra has no raster to build from it."
+        )
+
+    def test_a_run_that_records_no_positions_is_not_called_a_spot(self):
+        """0, 0 on every scan means no positions, not a spot (issue #587).
+
+        The run may be an image of tissue, so the refusal says what is
+        missing and what is known to cause it.
+        """
+        positions = [(0, scan, 0.0, 0.0) for scan in range(3)]
+        positions.append((0, 3, -1.0, -1.0))  # the no-position sentinel
+        mock_ml = self._setup_mock_ml(positions)
+
+        with pytest.raises(ConversionRefused) as refused:
+            build_imaging_grid(mock_ml, "handle", {0: FunctionType.MS})
+
+        message = str(refused.value)
+        assert "records no stage positions" in message
+        assert "3 positioned scans in 4 total" in message
+        assert "a stage moved by a script" in message
+        assert "one .raw per row" in message
+        assert "data-dependent DESI run" in message
+        assert "spot" not in message
+        assert "not an image" not in message
+
+    @pytest.mark.parametrize("x_mm, y_mm", [(0.0, 0.5), (0.5, 0.0)])
+    def test_a_spot_on_one_zero_axis_is_still_a_spot(self, x_mm, y_mm):
+        mock_ml = self._setup_mock_ml([(0, scan, x_mm, y_mm) for scan in range(3)])
+
+        with pytest.raises(ConversionRefused, match="spot, calibration"):
+            build_imaging_grid(mock_ml, "handle", {0: FunctionType.MS})
+
+    def test_functions_at_zero_beside_a_positioned_one_are_a_spot(self):
+        """The run records positions, so it must not be said to have none."""
+        positions = [(0, 0, 0.0, 0.0), (0, 1, 0.0, 0.0), (1, 0, 0.5, 0.5)]
+        mock_ml = self._setup_mock_ml(positions)
+        func_types = {0: FunctionType.MS, 1: FunctionType.MS}
+
+        with pytest.raises(ConversionRefused, match="spot, calibration"):
+            build_imaging_grid(mock_ml, "handle", func_types, include_functions=[0])
+
+    def test_a_run_without_positions_says_so_to_a_metadata_reader(self):
+        mock_ml = self._setup_mock_ml([(0, scan, 0.0, 0.0) for scan in range(3)])
+
+        grid = build_imaging_grid(
+            mock_ml, "handle", {0: FunctionType.MS}, allow_single_position=True
+        )
+
+        assert (grid.pixel_count_x, grid.pixel_count_y) == (1, 1)
+        assert "records no stage positions" in grid.no_raster_reason
+
     def test_single_pixel_grid_is_returned_for_metadata(self, thyra_logs):
         """A metadata document describes a spot acquisition too (issue #494).
 
@@ -624,6 +688,15 @@ class TestRegionPlacementRefusals:
 
         with pytest.raises(ConversionRefused, match=r"no step.*region="):
             _grid_from_scan_map(scan_map, pattern=pattern)
+
+    def test_a_one_point_region_at_zero_is_a_spot(self):
+        """The other region's scans carry positions, so the run has them."""
+        scan_map = _line(5000.0, 5000.0, 6, pitch=20.0)
+        scan_map.update({(0, scan): _make_scan_info(0.0, 0.0) for scan in (6, 7)})
+        pattern = _pattern((5000.0, 5000.0, 100.0, 1.0), (0.0, 0.0, 1.0, 1.0))
+
+        with pytest.raises(ConversionRefused, match="spot, calibration"):
+            _grid_from_scan_map(scan_map, pattern=pattern, region=2)
 
     def test_overlapping_spot_regions_fall_back_to_the_single_pixel_refusal(self):
         scan_map = {
