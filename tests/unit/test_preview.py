@@ -137,6 +137,9 @@ class TestUnreadableInputs:
         assert result.instrument_type is None
         assert result.pixel_size_um is None
         assert result.resampling_method is None
+        assert result.spectrum_representation is None
+        assert result.analyzer is None
+        assert result.width_at_mz is None
 
     def test_unsupported_extension(self, temp_dir):
         bogus = temp_dir / "data.xyz"
@@ -186,7 +189,9 @@ class TestARunWithNoRaster:
                 pass
 
         monkeypatch.setattr(
-            preview_module, "_build_reader", lambda path: (_SpotReader(), None)
+            preview_module,
+            "_open_source",
+            lambda path: (_SpotReader(), "waters", None),
         )
         spot = temp_dir / "spot.raw"
         spot.mkdir()
