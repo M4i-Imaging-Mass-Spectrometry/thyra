@@ -540,9 +540,9 @@ Windows), numpy arrays rather than lists:
 | `type_name`, `type_accession` | the quantity: `inverse reduced ion mobility` / `MS:1002815` (TIMS), or drift time / `MS:1002476` |
 | `unit_name`, `unit_accession` | e.g. `volt-second per square centimeter` / `MS:1002814` for 1/K0 |
 | `n_scans` | length of `values` (the TIMS ramp length on a Bruker source, the drift bin count on a Waters one) |
-| `values` | `float64[n_scans]`: the native axis when it is shared across pixels -- the 1/K0 of every TIMS scan of the first frame (from the vendor calibration, decreasing with scan number; when frames take TIMS calibrations of their own, each frame's points use that frame's 1/K0, and `calibration.n_frame_calibrations` is above 1; when which state Bruker's library applied is unknown, each frame's own 1/K0 is used too and the `calibration` block is absent) or of every feature of a continuous imzML export, or the drift time in ms of every Waters drift bin (ascending: from 0 on a Synapt, from the IMS cycle start delay on a Cyclic IMS); absent when mobility is per pixel |
+| `values` | `float64[n_scans]`: the native axis when it is shared across pixels -- the 1/K0 of every TIMS scan of the first frame (from the vendor calibration, decreasing with scan number; when frames take TIMS calibrations of their own (`calibration.n_frame_calibrations` above 1) or are each corrected for their own tunnel pressure (`calibration.pressure_compensation` is `"per_frame"`), each frame's points use that frame's 1/K0; when which state Bruker's library applied is unknown, each frame's own 1/K0 is used too and the `calibration` block is absent) or of every feature of a continuous imzML export, or the drift time in ms of every Waters drift bin (ascending: from 0 on a Synapt, from the IMS cycle start delay on a Cyclic IMS); absent when mobility is per pixel |
 | `acq_range` | `float64[2]`, `[lower, upper]`: the acquired range as declared, else the span of `values` |
-| `calibration` | `{model_type, coefficients, frame_id, stored_in, calibration_state_id, n_frame_calibrations}`: the vendor `TimsCalibration` row Bruker's library applied to frame `frame_id`, the frame `values` come from, provenance only. `stored_in` is `"calibration.sqlite"` (with the applied state's `calibration_state_id`) or `"analysis.tdf"`; `n_frame_calibrations` counts the rows the file's frames use between them. Absent when which state Bruker's library applied is unknown |
+| `calibration` | `{model_type, coefficients, frame_id, stored_in, calibration_state_id, n_frame_calibrations, pressure_compensation}`: the vendor `TimsCalibration` row Bruker's library applied to frame `frame_id`, the frame `values` come from, provenance only. `stored_in` is `"calibration.sqlite"` (with the applied state's `calibration_state_id`) or `"analysis.tdf"`; `n_frame_calibrations` counts the rows the file's frames use between them. `pressure_compensation` is `"per_frame"` when the 1/K0 are corrected for each frame's tunnel pressure and `"none"` when they are not; it is absent when the file does not settle it. A `calibration.sqlite` row holds that correction in its `coefficients`; an `analysis.tdf` row is given as stored, before the correction Bruker's library makes. The whole block is absent when which state Bruker's library applied is unknown |
 | `source` | `"bruker_tdf"`, `"imzml"` or `"waters_raw"` |
 | `bin_width` | `float`, only where the source defines its own equal-width bins (Waters drift bins): the width of one, in the axis unit. Its presence is what gives the heatmap one channel per bin (D53) |
 | `resolved_table` | element key of the mobility-resolved sibling table, when one was written |
@@ -918,8 +918,8 @@ applies to every other table.
     - `(precursor_mz, mz)` may legitimately repeat, which is why
       validation does not use that pair;
     - `precursor_mobility` is what tells the two apart (the 1/K0 at the
-      middle of the window's scan range -- a window spans a slice of the
-      ramp, and a scheduled method reports no apex).
+      middle of the window's scan range in the first frame -- a window spans a
+      slice of the ramp, and a scheduled method reports no apex).
 
 !!! danger "Aligning two datasets"
     `precursor_index` is a position in **one store's** precursor axis and

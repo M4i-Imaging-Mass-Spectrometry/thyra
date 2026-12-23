@@ -8,6 +8,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 
 from thyra.readers.bruker.timstof.timstof_reader import BrukerReader
@@ -807,6 +808,16 @@ class TestPerFrameMobilityWhenTheRowsAreUnknown:
     def test_one_known_row_keeps_the_axis(self):
         reader = _mobility_reader([(1, 10, 1), (2, 10, 1)])
         assert not reader._mobility_calibrated_per_frame()
+
+    @pytest.mark.parametrize(
+        "divisors, per_frame", [([1.02, 1.03], True), ([1.02, 1.02], False)]
+    )
+    def test_one_row_corrected_for_each_frame_s_pressure(self, divisors, per_frame):
+        """D97: one row is one axis only when every frame is corrected alike."""
+        reader = _mobility_reader([(1, 10, 1), (2, 10, 1)])
+        reader._pressure_corrected = True
+        reader._pressure_divisors_read = np.array(divisors)
+        assert reader._mobility_calibrated_per_frame() is per_frame
 
 
 class TestTheRangeOverFramesOfDifferentLength:

@@ -5428,6 +5428,8 @@ metadata document, never a store.
 **Status:** Implemented (2026-10-19), issue #518. Qualifies D46 for TDF: the
 axis `values` are the first frame's, and a frame with a TIMS calibration of
 its own is converted with it. No schema version change.
+Amended by D97: frames that share one row are also converted one by one when
+the library corrects them for different tunnel pressures.
 
 **Decision.** Five rules, each so that the store says what the library did.
 
@@ -8344,3 +8346,99 @@ compression converted with wrong values and is now refused.
 compression, other than its group's, is not caught: only spectrum 0 is
 checked, as for precision (D64). The real run measured is in processed
 mode; a continuous zlib export is covered by the unit tests only.
+
+## D97. A timsTOF store's 1/K0 are corrected for the tunnel pressure, and it says so
+
+**Status:** Implemented (2026-12-23), issue #598 (point 3). Amends D66.
+Stored 1/K0 change for a TDF without an applied `calibration.sqlite` state.
+No schema version change.
+
+**Decision.**
+
+- **Without a state, the library corrects.** With the recalibrated state on
+  (the default), a TDF is opened with Bruker's per-frame pressure
+  compensation (`tims_open_v2`, strategy 2). When a state is applied, the
+  library takes the state's rows as they are, so that store does not change.
+- **`--no-recalibrated` corrects nothing**, as before. It is the way to the
+  uncorrected values, so there is no new option.
+- **The library is asked only when the record is sound**: every frame has a
+  pressure, its polarity has a reference and a factor in `CalibrationInfo`,
+  and no frame would move by more than 10 %. Any other file is opened as
+  before and stays uncorrected, and a `WARNING` gives the reason. A sound
+  record that moves no frame needs no correction and gets no warning.
+- **The store says which it holds.** `uns["mobility_axis"]["calibration"]`
+  gains `pressure_compensation`. `"per_frame"`: the library corrected each
+  frame, or every row of the applied state is the analysis database's row
+  corrected for that frame's pressure. `"none"`: neither. Absent: the state's
+  rows are something else, such as a new mobility calibration, or they
+  changed and the file lacks the pressures needed to tell.
+- **Frames that share a row are converted one by one** when their corrections
+  differ, by the path D66 made for frames with rows of their own.
+- `coefficients` stay the row as stored. A state's row holds the correction;
+  the analysis database's does not. `n_frame_calibrations` still counts rows.
+
+**Why.** Issue #598 found the 1/K0 of a TIMSCONVERT export about 2 % above
+the `.d` route and took the Bruker reader to correct nothing. That held only
+for a folder without `calibration.sqlite`. With one, the default conversion
+was already corrected per frame. So two timsTOF stores could differ by up to
+3 % in 1/K0, and in collision cross section, by whether a side file had been
+written, and neither said so.
+
+**Measured** with the bundled Windows library on nine real TDF runs (315 to
+71,249 frames).
+
+- `tims_open` equals `tims_open_v2` with no compensation, bit for bit, on the
+  first and the last frame of all nine.
+- Six runs hold a `calibration.sqlite`. With its state applied, the strategy
+  changes nothing. The state holds one TIMS row for each distinct frame
+  pressure (101 to 5,021 rows).
+- On those six runs (66,183 frames) every row is the analysis database's row
+  with `C6` and `C7` divided by
+  `1 + factor / 100 * (reference pressure - frame pressure)`, to 2.3e-7. The
+  reference and the factor are `MobilitiyReferencePressure` and
+  `MobilitiyPressureCompensationFactor` (the vendor's spelling). No other
+  coefficient moves.
+- Of the three runs without the file, two have a sound record. The library
+  multiplies their 1/K0 by the same divisor, to 2.2e-16 on 60 frames each: by
+  1.0240 to 1.0267 on the run of issue #598, and by less than 1.0001 on the
+  other, whose factor is 3 instead of 50. No m/z moves.
+- The third (acquisition software 2.0, 2020) has no `Pressure` column and no
+  reference. The library would correct it by a funnel gauge relative to its
+  own first frame, by up to 0.3 %. That is drift, not a level that can be
+  compared between runs, so it stays uncorrected.
+- The run of issue #598 converted before and after: the summed table is
+  identical, and the heatmap holds the same current. Its strongest 1/K0
+  channel moves from 1.047 to 1.074. The issue gives 1.072 for the imzML
+  route. A run with a state gives the same store, its timestamp
+  and the new key aside.
+- Edited copies of `synthetic_tims.d`, asked for the correction: without the
+  reference, or without `CalibrationInfo`, the library fails to open the
+  file. Without the factor it crashes. A frame with no pressure is left
+  uncorrected among corrected ones. A pressure of 0 multiplies that frame's
+  1/K0 by 2.36. These are why the record is checked first.
+
+**How.** The check and, with a state, the comparison of its rows (tolerance
+1e-6) read the two databases only, so a `metadata_only` reader records the
+same as a conversion. Two exceptions: the library disagrees about which state
+is applied (D66), or it does not make the correction it is asked for. The
+second is said once at `WARNING`, and the store says `"none"`.
+
+**What changes in a store.** For a TDF with no applied state and a sound
+record: `uns["mobility_axis"]["values"]`, the heatmap's `mobility_edges` and
+counts, the mobility table's `mobility`, `ccs` and binning, and the MS/MS
+table's `precursor_mobility` (the first frame's, as in D66). A stated
+mobility range (`--mobility-min`, `--mobility-max`) now selects on corrected
+values. The declared acquisition range (`acq_range`) stays as the file gives
+it, uncorrected. The summed table, its m/z and the images do not change. The
+`calibration` block of every TDF gains the new key where the Decision gives it
+a value.
+
+**Alternatives.**
+
+- "Only record it." The stores would still not compare. This was the first
+  form of this entry.
+- "Correct with `--no-recalibrated` too." It would leave no way to the values
+  as acquired.
+- "Let the library correct the runs without a reference." See the third run.
+- "Record it for imzML too." Not done: whether an export states its
+  correction was not checked.

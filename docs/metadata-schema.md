@@ -303,7 +303,8 @@ timsTOF, Bruker's library turns every index into m/z itself. With
 `calibration.sqlite` that maps exactly the acquisition's frames, on TSF and
 TDF alike (a newer state that maps other frames is skipped); with
 `--no-recalibrated` it applies the analysis database's own calibration and
-none of the states.
+none of the states. The option also decides whether 1/K0 is corrected for the
+tunnel pressure, which `uns["mobility_axis"]` records and this block does not.
 Measured on one acquisition of each: a DataAnalysis 6.1 recalibration moved
 every ion of a TSF by +1.3 to +1.7 ppm, and a SCiLS Lab 2027a alignment,
 written into a TDF as its second state, moved each frame by -2.3 to +0.1 ppm.
@@ -312,7 +313,7 @@ stays unset for timsTOF, for two reasons. Whether the m/z carry the online
 lock-mass correction depends on that option, so it describes a conversion,
 not the source. And on a TDF the lock-mass state changed no m/z on either of
 the two acquisitions checked, so what it corrects cannot be read off the
-file. The mobility calibration's keys are not read: on the one imaging TDF
+file. The mobility calibration's keys are not read into this section: on the one imaging TDF
 with TIMS engaged its measured voltages are all zero and its standard
 deviation is 3578 %. And no person reaches the section: `CalibrationUser`
 and `MobilityCalibrationUser` are not read, and neither is the reference
