@@ -199,6 +199,7 @@ dependencies = [
     # below that floor fails the optical path with a misleading
     # "zarr 3.4.0 < 3 is not supported" that names the wrong package entirely.
     "zarr>=3.4.0, <3.5",              # tested 3.4.0
+    "zstandard>=0.22",  # Unpacks Bruker TSF spectra (readers/bruker/timstof/tsf_blocks.py)
     "imagecodecs>=2024.1.1",  # For reading compressed TIFF optical images
     # Floor is 0.13.2, not 0.13.0. anndata 0.13.0 imports
     # `typing_extensions.sentinel` (needs typing-extensions >= 4.16) but declares
@@ -303,15 +304,6 @@ test = [
     "pytest>=7.0.0",
     "pytest-cov>=4.0.0",
     "mock>=4.0.0",
-    # tests/data/fixtures/build_tdf_fixture.py compresses the TDF frame blocks
-    # with it. It reaches CI today only by accident -- xarray-spatial 0.10.17,
-    # four levels down from spatialdata, depends on it unconditionally -- and
-    # 0.10.18 has already moved it behind `geotiff`/`tests` extras that
-    # spatialdata does not request. `build_command` below re-locks on every
-    # release, so the first resolve that takes 0.10.18 would delete zstandard
-    # from the test environment. `test` rather than `dev` because that is the
-    # group tests.yml installs.
-    "zstandard>=0.22",
     # tests/unit/tools/test_ci_workflows.py and tests/unit/test_py_typed_marker.py
     # both `import yaml` at module scope to parse the workflow files they assert
     # over, and it was declared in no group at all: it resolves only because dask

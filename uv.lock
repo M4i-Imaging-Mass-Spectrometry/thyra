@@ -4473,6 +4473,7 @@ dependencies = [
     { name = "tqdm" },
     { name = "xarray" },
     { name = "zarr" },
+    { name = "zstandard" },
 ]
 
 [package.dev-dependencies]
@@ -4504,7 +4505,6 @@ test = [
     { name = "pytest" },
     { name = "pytest-cov" },
     { name = "pyyaml" },
-    { name = "zstandard" },
 ]
 
 [package.metadata]
@@ -4529,6 +4529,7 @@ requires-dist = [
     { name = "tqdm", specifier = ">=4.50.0" },
     { name = "xarray", specifier = ">=2024.10.0" },
     { name = "zarr", specifier = ">=3.4.0,<3.5" },
+    { name = "zstandard", specifier = ">=0.22" },
 ]
 
 [package.metadata.requires-dev]
@@ -4560,7 +4561,6 @@ test = [
     { name = "pytest", specifier = ">=7.0.0" },
     { name = "pytest-cov", specifier = ">=4.0.0" },
     { name = "pyyaml", specifier = ">=6.0.0" },
-    { name = "zstandard", specifier = ">=0.22" },
 ]
 
 [[package]]
