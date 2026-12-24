@@ -246,7 +246,8 @@ run.
       declares the wrong type of spectrum. It changes which m/z axis Thyra
       chooses.
     - `--no-recalibrated` (Bruker timsTOF): use the calibration recorded
-      during the acquisition, instead of the newest recalibration.
+      during the acquisition, instead of the newest recalibration. Ion
+      mobility is then not corrected for gas pressure.
     - `--tdf-spectrum vendor_centroid` (Bruker timsTOF with ion mobility):
       use Bruker's own peak-picked spectrum instead of the sum of all scans.
     - `--mobility-grid` (Bruker timsTOF with ion mobility, or processed

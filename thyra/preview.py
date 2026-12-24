@@ -34,8 +34,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .core.registry import detect_format, get_reader_class, resolve_run
+from .metadata.schema import build_msi_metadata
+from .resampling.axis_planner import axis_name, reference_params
 from .resampling.decision_tree import ResamplingDecisionTree
-from .resampling.types import AxisType, ResamplingMethod
+from .resampling.types import AxisType, ResamplingConfig, ResamplingMethod
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +133,28 @@ class MsiPreview:
             axis reads it here and passes one pair to every conversion.
             Reported whatever :attr:`instrument_type` is: an instrument
             may declare a law without its detector picking ``tof``.
+        spectrum_representation: ``"profile"`` or ``"centroid"``, as a
+            conversion records it in
+            ``msi_metadata.ms_analysis.spectrum_representation``.  ``None``
+            where the conversion leaves it out: the source does not say, or
+            Thyra only guessed.  An imzML preview follows the file's first
+            spectrum and a conversion every spectrum it converts, so the
+            two can differ when the spectra do not all state the same
+            (D81).
+        analyzer: The mass analyser, as a conversion records it in
+            ``ms_analysis.analyzer`` (``"TOF"``, ``"FTICR"``, ...), or
+            ``None`` where the conversion leaves it out.  On an imzML it
+            follows the first spectrum too, which matters only when the
+            spectra name different instrument configurations.
+        width_at_mz: ``(width_da, reference_mz)``, the bin width a
+            resampling conversion of this source uses when the caller sends
+            no setting that shapes the axis (a width, a reference m/z, an
+            axis type, a bin count or a TOF law).  It belongs to the axis law
+            :attr:`instrument_type` names, and like that field it is a
+            default when the instrument is not recognised.  ``None`` when
+            metadata could not be read.  A range so narrow that the width
+            gives fewer bins than the converter's minimum is laid finer
+            than this, whoever chose the width.
     """
 
     mz_range: Optional[Tuple[float, float]]
@@ -144,6 +168,9 @@ class MsiPreview:
     resampling_method: Optional[ResamplingMethod] = None
     regions: Optional[List[Dict[str, Any]]] = None
     tof_law: Optional[Tuple[float, float]] = None
+    spectrum_representation: Optional[str] = None
+    analyzer: Optional[str] = None
+    width_at_mz: Optional[Tuple[float, float]] = None
 
 
 def _region_summary(reader: Any) -> Optional[List[Dict[str, Any]]]:
@@ -272,12 +299,21 @@ def _unreadable(path: Path, error: str) -> MsiPreview:
 
 
 def _build_reader(path: Path) -> tuple[Optional[Any], Optional[str]]:
-    """Detect format + construct a reader.  Returns (reader, error).
+    """:func:`_open_source` for a caller that has no use for the format."""
+    reader, _format_name, error = _open_source(path)
+    return reader, error
 
-    Either ``reader`` is a live :class:`BaseMSIReader` and ``error`` is
-    ``None``, or ``reader`` is ``None`` and ``error`` carries the
-    failure message.  Splitting this out keeps :func:`preview_msi`
-    below the C901 complexity threshold.
+
+def _open_source(
+    path: Path,
+) -> tuple[Optional[Any], Optional[str], Optional[str]]:
+    """Detect format + construct a reader.  Returns (reader, format, error).
+
+    Either ``reader`` is a live :class:`BaseMSIReader`, ``format`` the name
+    it is registered under and ``error`` ``None``, or ``reader`` and
+    ``format`` are ``None`` and ``error`` carries the failure message.  The
+    format is handed on because detecting it again costs a Bruker preview a
+    third of its time.
 
     We pass ``metadata_only=True`` as a kwarg so readers that have
     expensive setup (notably :class:`BrukerReader`'s SDK DLL load)
@@ -289,19 +325,19 @@ def _build_reader(path: Path) -> tuple[Optional[Any], Optional[str]]:
         # A folder of several runs is refused, naming them (issue #525).
         path = resolve_run(path)
     except Exception as exc:
-        return None, str(exc)
+        return None, None, str(exc)
     try:
         format_name = detect_format(path)
     except Exception as exc:  # pragma: no cover - defensive
-        return None, f"Format detection failed: {exc}"
+        return None, None, f"Format detection failed: {exc}"
     try:
         reader_class = get_reader_class(format_name)
     except Exception as exc:  # pragma: no cover - defensive
-        return None, f"No reader for format '{format_name}': {exc}"
+        return None, None, f"No reader for format '{format_name}': {exc}"
     try:
-        return reader_class(path, metadata_only=True), None
+        return reader_class(path, metadata_only=True), format_name, None
     except Exception as exc:
-        return None, f"Reader construction failed: {exc}"
+        return None, None, f"Reader construction failed: {exc}"
 
 
 def _guess_axis_type(essential: Any, comprehensive: Any) -> Optional[AxisType]:
@@ -356,6 +392,53 @@ def _guess_tof_law(essential: Any, comprehensive: Any) -> Optional[Tuple[float, 
     return float(law[0]), float(law[1])
 
 
+def _guess_width_at_mz(
+    essential: Any, comprehensive: Any
+) -> Optional[Tuple[float, float]]:
+    """Best-effort default bin width.  Returns ``None`` on hard failure.
+
+    Same contract as :func:`_guess_axis_type`.  The width is
+    :func:`~thyra.resampling.axis_planner.reference_params`'s answer to an
+    empty request, which is where a conversion's own default comes from.
+    """
+    try:
+        metadata_dict = _resampling_metadata_dict(essential, comprehensive)
+        tree = ResamplingDecisionTree()
+        width, reference_mz = reference_params(
+            ResamplingConfig(),
+            axis_name(tree.select_axis_type(metadata_dict)),
+            detected_width=tree.select_reference_width(metadata_dict),
+            detected_tof_law=tree.select_tof_law(metadata_dict),
+        )
+    except Exception as exc:
+        logger.debug("Bin width auto-detection failed for preview: %s", exc)
+        return None
+    return float(width), float(reference_mz)
+
+
+def _recorded_ms_analysis(
+    comprehensive: Any, source_format: Optional[str]
+) -> Tuple[Optional[str], Optional[str]]:
+    """``(spectrum_representation, analyzer)`` as a conversion records them.
+
+    Read off the block the conversion's own builder makes, so what is left
+    out there is left out here.  The pixel size only fills a mandatory
+    field; the block is discarded.
+    """
+    if comprehensive is None:
+        return None, None
+    try:
+        analysis = build_msi_metadata(
+            comprehensive,
+            pixel_size_um=(1.0, 1.0),
+            source_format=source_format,
+        ).ms_analysis
+    except Exception as exc:
+        logger.debug("Acquisition facts unavailable for preview: %s", exc)
+        return None, None
+    return analysis.spectrum_representation, analysis.analyzer
+
+
 def _close_quietly(reader: Optional[Any]) -> None:
     """Close a reader, swallowing any errors.  Best-effort cleanup."""
     if reader is None:
@@ -398,7 +481,7 @@ def preview_msi(path: Path) -> MsiPreview:
     if not path.exists():
         return _unreadable(path, f"Path does not exist: {path}")
 
-    reader, error = _build_reader(path)
+    reader, source_format, error = _open_source(path)
     if reader is None:
         return _unreadable(path, error or "Reader unavailable")
 
@@ -414,8 +497,8 @@ def preview_msi(path: Path) -> MsiPreview:
         if isinstance(no_raster, str):
             return _unreadable(path, f"Could not read essential metadata: {no_raster}")
 
-        # Comprehensive metadata is needed only for the AxisType guess.
-        # If it fails, the rest of the preview is still valid.
+        # Comprehensive metadata is needed only for the resampling defaults
+        # and the acquisition facts.  If it fails, the rest is still valid.
         comprehensive = None
         try:
             comprehensive = reader.get_comprehensive_metadata()
@@ -423,6 +506,7 @@ def preview_msi(path: Path) -> MsiPreview:
             logger.debug("Comprehensive metadata unavailable for preview: %s", exc)
 
         dims = essential.dimensions
+        representation, analyzer = _recorded_ms_analysis(comprehensive, source_format)
         return MsiPreview(
             mz_range=(
                 (float(essential.mass_range[0]), float(essential.mass_range[1]))
@@ -443,6 +527,9 @@ def preview_msi(path: Path) -> MsiPreview:
             resampling_method=_guess_resampling_method(essential, comprehensive),
             regions=_region_summary(reader),
             tof_law=_guess_tof_law(essential, comprehensive),
+            spectrum_representation=representation,
+            analyzer=analyzer,
+            width_at_mz=_guess_width_at_mz(essential, comprehensive),
         )
     finally:
         _close_quietly(reader)

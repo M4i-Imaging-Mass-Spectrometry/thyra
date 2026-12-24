@@ -173,8 +173,9 @@ def _window_mobility(reader: BaseMSIReader) -> Callable[[Any], float]:
     slice of the ramp rather than a point, and a scheduled method reports
     no apex, so the midpoint is the honest representative. Read off the
     mobility axis, which is the first frame's: when frames take TIMS
-    calibrations of their own, the window's 1/K0 moves a little from
-    frame to frame (a few scans' width at most on real runs), and the
+    calibrations of their own, or are corrected for their own tunnel
+    pressure, the window's 1/K0 moves a little from frame to frame (by at
+    most 0.3 % within any real run measured), and the
     first frame's value stands for all of them. ``NaN`` when the source
     has no per-scan mobility axis to look it up in.
     """

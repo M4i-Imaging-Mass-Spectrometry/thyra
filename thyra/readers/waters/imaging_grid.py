@@ -947,6 +947,49 @@ def _warn_on_sentinel_pixel(
         )
 
 
+def _records_no_positions(scan_map: Dict[Tuple[int, int], ScanInfoData]) -> bool:
+    """Whether every positioned scan of the whole run reports exactly 0, 0.
+
+    Asked of the run, not of the functions or the region being converted: a
+    region that is one point at 0, 0 is a spot when other scans of the run
+    say where they are.
+    """
+    census = _census(scan_map, None)
+    return set(census.x_positions) == {0.0} and set(census.y_positions) == {0.0}
+
+
+def _single_position_reason(
+    scope: _Scope,
+    x_um: float,
+    y_um: float,
+    scan_map: Dict[Tuple[int, int], ScanInfoData],
+) -> str:
+    """Why a run whose positioned scans share one stage position is refused.
+
+    A spot acquisition reports where the spot is. A run that recorded no
+    stage positions reports exactly 0, 0 on every scan, and such a run can
+    be an image, so it is not called a spot (issue #587). The library's own
+    imaging flag is true for both and cannot tell them apart.
+    """
+    scans = f"{scope.positioned} positioned scans in {len(scan_map)} total"
+    if _records_no_positions(scan_map):
+        return (
+            f"This run records no stage positions: every positioned scan "
+            f"reports 0, 0 ({scans}). It may be an image, but Thyra cannot "
+            f"tell which pixel each scan belongs to. Known causes: a stage "
+            f"moved by a script, an image stored as one .raw per row, or a "
+            f"data-dependent DESI run."
+        )
+    return (
+        f"Every positioned scan reports the same stage position "
+        f"(x={x_um:.1f} um, y={y_um:.1f} um), so "
+        f"this acquisition has a single pixel: {scans}. A one-pixel raster "
+        f"with a 0.0 um pitch is a spot, calibration or tuning "
+        f"acquisition, not an image -- Thyra has no raster to build "
+        f"from it."
+    )
+
+
 def _grid_from_scan_map(
     scan_map: Dict[Tuple[int, int], ScanInfoData],
     functions: Optional[Iterable[int]] = None,
@@ -1009,23 +1052,14 @@ def _grid_from_scan_map(
     # everything downstream then agrees the run is a legitimate 1x1 image
     # with a 0.0 um pitch (lateral extent is 0, so both pixel sizes below
     # come out 0.0) and converts the whole acquisition onto one pixel
-    # without a word. Measured on the Xevo DESI share, 76 of 105 .raw dirs
-    # land here -- every one of them a calibration, a tuning run, a lysis
-    # test or a single-spot DDA acquisition, and not one of them an image.
-    # Real DESI images on that same share do carry stage coordinates in
-    # these fields and grid normally (401x401, 247x140, ...), so this
-    # refuses the non-images without costing anything real. See issue #213.
+    # without a word (issue #213). Two kinds of run land here: a spot at a
+    # real position, and a run that recorded no positions, which can be an
+    # image (issue #587). Neither has a raster; the reason tells them apart.
     no_raster_reason: Optional[str] = None
     pixel_sizes, sources = fit.pixel_sizes, fit.sources
     if x_lattice.count == 1 and y_lattice.count == 1:
-        no_raster_reason = (
-            f"Every positioned scan reports the same stage position "
-            f"(x={x_lattice.origin:.1f} um, y={y_lattice.origin:.1f} um), so "
-            f"this acquisition has a single pixel: {scope.positioned} "
-            f"positioned scans in {len(scan_map)} total. A one-pixel raster "
-            f"with a 0.0 um pitch is a spot, calibration or tuning "
-            f"acquisition, not an image -- Thyra has no raster to build "
-            f"from it."
+        no_raster_reason = _single_position_reason(
+            scope, x_lattice.origin, y_lattice.origin, scan_map
         )
         if unused_line_file is not None:
             no_raster_reason += unused_line_file.note()
@@ -1173,8 +1207,8 @@ def build_imaging_grid(
     Raises:
         ValueError: If no scan carries a laser position, if the positions do
             not lie on a regular raster, or if every positioned scan carries
-            the *same* one -- a single-pixel "raster" is a spot acquisition,
-            not an image -- unless ``allow_single_position`` is set. Also
+            the *same* one -- a spot acquisition, or a run that records no
+            stage positions -- unless ``allow_single_position`` is set. Also
             if ``region`` names no region of the run.
     """
     scan_map: Dict[Tuple[int, int], ScanInfoData] = {}

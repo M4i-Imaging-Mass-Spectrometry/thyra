@@ -271,6 +271,42 @@ class TestTheRecalibrationOption:
 
         dll.tims_open.assert_called_once_with(b"/data/run.d", flag)
 
+    def test_the_pressure_correction_is_asked_for_per_frame(self):
+        dll = FakeDll({})
+        dll.tims_open_v2 = MagicMock(return_value=43)
+        sdk = make_sdk(dll)
+
+        assert sdk.open_file("/data/run.d", True, correct_pressure=True) == 43
+
+        dll.tims_open_v2.assert_called_once_with(b"/data/run.d", 1, 2)
+        dll.tims_open.assert_not_called()
+        assert sdk.pressure_corrected is True
+
+    @pytest.mark.parametrize("exported", [True, False])
+    def test_a_library_that_cannot_correct_opens_the_file_uncorrected(
+        self, exported, thyra_logs
+    ):
+        dll = FakeDll({})
+        if exported:
+            dll.tims_open_v2 = MagicMock(return_value=0)
+        sdk = make_sdk(dll)
+
+        with thyra_logs("thyra", logging.WARNING) as records:
+            assert sdk.open_file("/data/run.d", True, correct_pressure=True) == 42
+
+        dll.tims_open.assert_called_once_with(b"/data/run.d", 1)
+        assert sdk.pressure_corrected is False
+        assert ["kept uncorrected" in r.getMessage() for r in records] == [True]
+
+    def test_a_file_that_does_not_open_is_not_called_uncorrected(self, thyra_logs):
+        dll = FakeDll({})
+        dll.tims_open_v2 = MagicMock(return_value=0)
+        dll.tims_open = MagicMock(return_value=0)
+        with thyra_logs("thyra", logging.WARNING) as records:
+            with pytest.raises(SDKError, match="Failed to open"):
+                make_sdk(dll).open_file("/data/run.d", True, correct_pressure=True)
+        assert not [r for r in records if "uncorrected" in r.getMessage()]
+
     @pytest.mark.parametrize("option, flag", [(True, 1), (False, 0)])
     def test_tsf_open_is_given_the_option(self, option, flag):
         dll = MagicMock()

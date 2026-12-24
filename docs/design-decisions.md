@@ -815,6 +815,47 @@ energy (35.0, and a 6 -> 30 eV ramp on one), so `precursor_mz` is the field
 to trust. `quadIsolationStart`/`End` stay 0.0 even on these, so the
 isolation window has no offsets from this API and only a target.
 
+### What later Waters runs showed (2026-12-23)
+
+The decision above stands. Four things it was argued from do not hold as
+written (issues #587 and #588).
+
+**The real MS/MS check no longer converts.** `20170818_08.raw`, registered
+as `waters_g1_msms_spot_377`, is refused by the raster fit: the reading at
+344.38 um sits 46.2 % of a pitch off the nearest line. The refusal is right,
+since the run is 32 scans on 5 positions. Two MS/MS images take its place,
+converted with 4.9.0 on 2026-12-01:
+
+| Data set | Instrument | Raster | Store records |
+|---|---|---|---|
+| `waters_g1_maldi_msms_304` | Synapt G1, MALDI | 133 x 184, 24,472 pixels | one window at m/z 304.2, collision energy 15, CID |
+| `waters_xevo_desi_msms_629` | Xevo G2-XS QTof, DESI | 43 x 31, 1,318 pixels | one window at m/z 629.02, collision energy 22, CID |
+
+Both record `ms_analysis.fragmentation` at MS level 2 and one window in
+`uns["msms_schedule"]`, with source `waters_masslynx`. No function is
+excluded, and no `_msms` table is written, because one precursor needs none.
+
+**The count of 113 MS/MS methods is incomplete.** A count on 2026-12-01
+found an MS/MS function declared in 754 of 2,765 `.raw` folders of one DESI
+instrument, and in 858 of 3,740 of two Synapts. Real images are among them.
+
+**Several constant precursors over one raster do exist.**
+`waters_xevo_desi_rows_4func` holds four MS/MS functions, each on its own
+precursor, stored as one `.raw` per row. Thyra cannot read that layout yet,
+so there is still no demultiplexed Waters table (issue #586).
+
+**One shared position is not always a spot.** The survey counted every run
+that collapses to one pixel as a calibration, a tuning run or a spot. A run
+whose every scan reports exactly 0, 0 recorded no positions, and it can be
+an image: `waters_xevo_desi_dda_tissue` is 35,038 scans over tissue. Such a
+run is still refused, unless the line file of a stage script places its
+scans (D94), but the message now says that the positions are missing. A
+spot at a real position keeps the old message.
+`waters_dda_neg_16func` is also such a run: its 848 scans all report 0, 0.
+So that its 16 functions share a position is not a measurement of where they
+were acquired, and nothing in the file shows whether it was a single spot.
+The rule for functions that compete for the same pixels does not change.
+
 ---
 
 ## D8. The `var` frame is the memory peak, and stays so
@@ -5387,6 +5428,8 @@ metadata document, never a store.
 **Status:** Implemented (2026-10-19), issue #518. Qualifies D46 for TDF: the
 axis `values` are the first frame's, and a frame with a TIMS calibration of
 its own is converted with it. No schema version change.
+Amended by D97: frames that share one row are also converted one by one when
+the library corrects them for different tunnel pressures.
 
 **Decision.** Five rules, each so that the store says what the library did.
 
@@ -8094,6 +8137,11 @@ laboratory's copies state, not an independent reading of the stage.
 no position at all, as opposed to one shared position. Runs acquired one
 `.raw` per line, whose line number is in the file name (issue #586). A
 changed wording of the refusal for runs with no positions (issue #587).
+
+**Since then** (2026-12-23). The wording has changed: a run whose every scan
+reports 0, 0, and that no line file places, is now told that it records no
+stage positions. What is placed and what is refused is as above. See the
+last section of D7.
 
 **Known limits.** The two lit scans at the end of each line are not
 converted. A scan record's position is in mm and -1.0 on both axes means
