@@ -101,7 +101,7 @@ class TestAGridPastMemory:
     def test_a_grid_near_the_limit_is_warned_about(self, thyra_logs):
         with thyra_logs("thyra", logging.WARNING) as records:
             refusal = memory_guard.pixel_grid_refusal(
-                (1000, 1000), 4, records_order=True, available_gb=0.06
+                (1000, 1000), 4, records_order=True, available_gb=0.15
             )
         assert refusal is None
         assert "1,000 x 1,000 = 1,000,000 positions" in records.text

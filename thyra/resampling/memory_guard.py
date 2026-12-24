@@ -374,9 +374,10 @@ def _per_bin_text(n_tables: int, n_regions: int) -> str:
 
 #: What the streaming converter allocates per position of the pixel grid
 #: before a spectrum is read: three ``bool`` arrays (occupancy, measured,
-#: repeats) and the float64 TIC. Positions no spectrum reaches cost the
-#: same, so a sparse grid pays for every one of them.
-GRID_BYTES_PER_POSITION = 3 + 8
+#: repeats), the float64 TIC, and the row statistics taken during the one
+#: read (three float64 and a uint32, D98). Positions no spectrum reaches
+#: cost the same, so a sparse grid pays for every one of them.
+GRID_BYTES_PER_POSITION = 3 + 8 + 28
 
 #: What a grid position adds when the reader knows the acquisition order:
 #: the int64 smallest order per position.

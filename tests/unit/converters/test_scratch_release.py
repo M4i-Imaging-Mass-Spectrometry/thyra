@@ -30,6 +30,7 @@ from pathlib import Path
 import pytest
 
 from tests.fixtures.mock_msi_generator import MockMSIConfig, MockMSIReader
+from thyra.converters.spatialdata import streaming_converter
 from thyra.converters.spatialdata.streaming_converter import (
     StreamingSpatialDataConverter,
 )
@@ -205,8 +206,34 @@ class TestAnInterrupt:
 
         assert closed == [True]
 
-    def test_an_interrupt_during_the_passes_is_the_same(self, tmp_path):
+    def test_an_interrupt_during_the_one_read_is_the_same(self, tmp_path, monkeypatch):
+        """The rows kept so far are on disk by then, and go too (D98)."""
+        monkeypatch.setattr(streaming_converter, "BATCH_ENTRIES", 1)
+        seen = []
+
+        class _InterruptingReader(MockMSIReader):
+            def iter_spectra(self):
+                for n, spectrum in enumerate(super().iter_spectra()):
+                    if n == 3:
+                        seen.extend(_scratch(tmp_path))
+                        raise KeyboardInterrupt
+                    yield spectrum
+
+        converter = _converter(_InterruptingReader(_config()), tmp_path / "o.zarr")
+        assert converter.convert() is False
+
+        assert seen, "no batch was on disk when the read was interrupted"
+        assert _scratch(tmp_path) == []
+
+    def test_an_interrupt_during_the_second_read_is_the_same(
+        self, tmp_path, monkeypatch
+    ):
         """Not only the write: the scatter is where a long run spends its time."""
+        monkeypatch.setattr(
+            StreamingSpatialDataConverter,
+            "_reads_once",
+            staticmethod(lambda passes: False),
+        )
 
         class _InterruptingReader(MockMSIReader):
             def iter_spectra(self):

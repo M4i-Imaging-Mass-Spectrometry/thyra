@@ -880,6 +880,16 @@ class SiblingTables:
 
         return scratch_directory(f".thyra_{prefix}_", parent=self.store_path().parent)
 
+    def new_row_folder(self) -> Path:
+        """A folder for the summed table's kept rows.
+
+        Their owner removes it. It is listed with the others as well, so
+        that one still held open then is tried again at the end.
+        """
+        scratch = self._new_scratch("rows")
+        self._table_scratch.append((None, scratch))
+        return scratch
+
     def register_scratch(self, prefix: str, assembly: Any) -> Path:
         """A scratch directory for ``assembly``, released with the others once written."""
         scratch = self._new_scratch(prefix)

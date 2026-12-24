@@ -104,18 +104,24 @@ pip install thyra
 
 ## What works on which computer
 
-Most data can be converted on any computer. Two formats need Windows or
-Linux, because Thyra reads them with the instrument maker's own software,
-which Thyra includes only for those systems.
+Most data can be converted on any computer. Waters data and part of the
+Bruker timsTOF data need Windows or Linux. Thyra reads them with the
+instrument maker's own software, which it includes only for those systems.
 
 | Data | Windows | Linux | macOS |
 |---|---|---|---|
 | imzML, Bruker solariX, Bruker rapifleX, PHI, mzPeak | yes | yes | yes |
-| Bruker timsTOF | yes | yes | no |
+| Bruker timsTOF, without ion mobility | yes | yes | most files |
+| Bruker timsTOF, with ion mobility | yes | yes | no |
 | Waters | yes | yes | no |
 
-On a Mac, convert timsTOF and Waters data on a Windows or Linux computer,
-then copy the `.zarr` result back. The result opens on any system.
+A timsTOF folder without ion mobility holds a file named `analysis.tsf`; one
+with ion mobility holds `analysis.tdf`. A few `analysis.tsf` files use a mass
+calibration that only Bruker's software can apply. Thyra says so when it
+meets one on a Mac.
+
+What a Mac cannot convert, convert on a Windows or Linux computer, then copy
+the `.zarr` result back. The result opens on any system.
 
 ## Update Thyra
 

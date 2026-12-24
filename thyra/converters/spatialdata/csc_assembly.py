@@ -106,6 +106,9 @@ class CountCeilingExceeded(ConversionRefused, MemoryError):
 SORT_CHUNK_ENTRIES = 16_000_000
 
 _COUNT_DTYPE = np.uint32
+#: Keys gathered before they are added to the counts, and the widest span
+#: for which they are.
+_COUNT_AT_ONCE = 1 << 20
 
 
 def sort_csc_columns(
@@ -385,6 +388,13 @@ class CscAssembly:
         self._counts: Optional[NDArray[np.uint32]] = np.zeros(
             self.span, dtype=_COUNT_DTYPE
         )
+        # Keys counted but not yet added to ``_counts``. Adding a million at
+        # once costs a fraction of adding each row's; a wider span than that
+        # is counted row by row, since every addition walks all of it.
+        self._uncounted = np.empty(
+            _COUNT_AT_ONCE if self.span <= _COUNT_AT_ONCE else 0, dtype=np.int64
+        )
+        self._n_uncounted = 0
         self.n_nonzeros = 0
         #: Whether every row so far arrived at or after the previous one.
         #: Ascending rows make the scattered columns canonical for free.
@@ -415,9 +425,23 @@ class CscAssembly:
             raise RuntimeError("Counting is finished; this row cannot be added")
         self._note_row(row)
         if keys.size:
-            # Unique within the row, so a fancy-indexed increment is exact.
-            self._counts[keys] += 1
-            self.n_nonzeros += int(keys.size)
+            n = int(keys.size)
+            if n > self._uncounted.size:
+                # Unique within the row, so a fancy-indexed increment is exact.
+                self._counts[keys] += 1
+            else:
+                if self._n_uncounted + n > self._uncounted.size:
+                    self._add_uncounted()
+                begin = self._n_uncounted
+                self._uncounted[begin : begin + n] = keys
+                self._n_uncounted = begin + n
+            self.n_nonzeros += n
+
+    def _add_uncounted(self) -> None:
+        if self._counts is not None and self._n_uncounted:
+            keys = self._uncounted[: self._n_uncounted]
+            self._counts += np.bincount(keys, minlength=self.span).astype(_COUNT_DTYPE)
+        self._n_uncounted = 0
 
     def finish_counting(self) -> int:
         """Name the occupied keys; returns how many there are.
@@ -427,6 +451,8 @@ class CscAssembly:
         """
         if self._counts is None:
             raise RuntimeError("Counting is already finished")
+        self._add_uncounted()
+        self._uncounted = np.empty(0, dtype=np.int64)
         if self._keep_empty:
             self.unique_keys = np.arange(self.span, dtype=np.int64)
         else:
@@ -510,6 +536,32 @@ class CscAssembly:
         self._indices[destinations] = row
         self._data[destinations] = values
         self._write_pos[columns] += 1
+
+    def place_columns(
+        self,
+        lo: int,
+        hi: int,
+        rows: NDArray[np.int64],
+        values: NDArray[np.float64],
+    ) -> None:
+        """Write whole columns ``lo`` to ``hi`` at once, instead of row by row.
+
+        For rows kept from the first read (``spill.RowSpill``). The entries
+        come column by column, and within a column in the order the rows
+        were counted, which is where :meth:`scatter` would have put them.
+        """
+        if self.indptr is None or self._write_pos is None:
+            raise RuntimeError("place_columns() needs allocate() first")
+        if self._indices is None or self._data is None:
+            raise RuntimeError("place_columns() after release()")
+        start, end = int(self.indptr[lo]), int(self.indptr[hi])
+        if rows.size != end - start:
+            raise RuntimeError(
+                f"{rows.size} entries for columns counted at {end - start}"
+            )
+        self._indices[start:end] = rows
+        self._data[start:end] = values
+        self._write_pos[lo:hi] = self.indptr[lo + 1 : hi + 1]
 
     def matrix(self) -> sparse.csc_matrix:
         """The finished, canonical matrix over the memmaps, without copying them.

@@ -127,6 +127,81 @@ class NearestNeighborStrategy(ResamplingStrategy):
 
         return nn_accumulate(self.map_to_bins(mzs), intensities)
 
+    @property
+    def may_share_an_axis(self) -> bool:
+        """Whether the source may be giving every spectrum the same m/z values.
+
+        True until enough spectra have differed (:meth:`_resample_via_cache`).
+        """
+        return self._shared_cache is not False
+
+    def resample_many(
+        self,
+        mzs: NDArray[np.float64],
+        intensities: NDArray[np.float64],
+        starts: NDArray[np.int64],
+    ) -> Tuple[
+        NDArray[np.int_], NDArray[np.float64], NDArray[np.int64], NDArray[np.bool_]
+    ]:
+        """:meth:`resample` for several spectra whose peaks lie end to end.
+
+        The same bins and the same sums, bit for bit, for every ordinary
+        spectrum: finite, non-negative intensities, m/z values inside the
+        kept range, and bins that do not fall. Any other spectrum is left
+        out and marked, for the caller to take through :meth:`resample`.
+        Changes nothing on this object, so threads can share it.
+
+        Args:
+            mzs: The m/z values of all the spectra.
+            intensities: Their intensities.
+            starts: Where each spectrum starts, and the end of the last.
+
+        Returns:
+            ``(bins, values, bounds, ordinary)``: spectrum ``i`` fills
+            ``bins[bounds[i]:bounds[i + 1]]`` with ``values`` at the same
+            place, if ``ordinary[i]``.
+        """
+        n_spectra = starts.size - 1
+        lo_mz, hi_mz = self.kept_range
+        good = (mzs >= lo_mz) & (mzs <= hi_mz)
+        good &= (intensities >= 0) & np.isfinite(intensities)
+        ordinary = np.ones(n_spectra, dtype=bool)
+        sizes = np.diff(starts)
+        if not good.all():
+            bad = np.searchsorted(starts, np.flatnonzero(~good), side="right") - 1
+            ordinary[bad] = False
+            stays = np.repeat(ordinary, sizes)
+            mzs, intensities = mzs[stays], intensities[stays]
+            sizes = np.where(ordinary, sizes, 0)
+        bounds = np.concatenate(([0], np.cumsum(sizes)))
+        bins = self.map_to_bins(mzs).astype(np.int_, copy=False)
+        if not bins.size:
+            return bins, np.empty(0), bounds, ordinary
+
+        # The first entry of every bin of every spectrum.
+        step = np.diff(bins)
+        inner = bounds[1:-1]
+        inner = inner[(inner > 0) & (inner < bins.size)]
+        falls = step < 0
+        falls[inner - 1] = False
+        opens = np.ones(bins.size, dtype=bool)
+        np.not_equal(step, 0, out=opens[1:])
+        opens[inner] = True
+        if falls.any():
+            fallen = np.flatnonzero(falls) + 1
+            ordinary[np.searchsorted(bounds, fallen, side="right") - 1] = False
+
+        values = intensities
+        if not opens.all():
+            first = np.flatnonzero(opens)
+            bins, values = bins[first], np.add.reduceat(values, first)
+            bounds = np.searchsorted(first, bounds)
+        keep = values != 0
+        if not keep.all():
+            bounds = np.concatenate(([0], np.cumsum(keep)))[bounds]
+            bins, values = bins[keep], values[keep]
+        return bins, values, bounds, ordinary
+
     def _build_shared_cache(
         self, mzs: NDArray[np.float64]
     ) -> Optional[SharedAxisNNCache]:

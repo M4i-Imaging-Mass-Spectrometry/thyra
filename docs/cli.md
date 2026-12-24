@@ -363,13 +363,14 @@ thyra input.imzML output.zarr \
 No options: every conversion streams, and every table is CSC.
 
 !!! info "Every conversion streams"
-    There is no streaming mode to switch on: every conversion makes two passes
-    over the source -- one to count, one to scatter straight into memory-mapped
-    CSC arrays -- and writes each table from those arrays, so the matrix is
-    never held in RAM whatever the dataset's size. On a small file the second
-    pass costs about a third of the run;
-    [Design Decisions](design-decisions.md#d11-one-converter) explains why
-    there is one converter.
+    There is no streaming mode to switch on: every conversion builds each table
+    in memory-mapped CSC arrays, so the matrix is never held in RAM whatever
+    the dataset's size. The source is read once, and its spectra wait in
+    temporary files next to the output until every column's size is known. It
+    is read a second time when an ion mobility or MS/MS table is built along
+    with the summed table, or when the drive has no room for the temporary
+    files. [Design Decisions](design-decisions.md#d11-one-converter) explains
+    why there is one converter.
 
 !!! warning "Options kept or removed for old scripts"
     - `--streaming auto|true|false` is still accepted so existing scripts

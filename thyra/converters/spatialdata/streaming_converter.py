@@ -1,12 +1,13 @@
 # thyra/converters/spatialdata/streaming_converter.py
 
-"""The two-pass loop of the SpatialData converter: every table built out of core.
+"""The main loop of the SpatialData converter: every table built out of core.
 
 What this module owns (design decision D24): the table units, one per z
 plane or one for the volume (``_TableUnit``, ``_plan_tables``,
 ``_locate``); the two passes over the source (``_count_pass``,
 ``_scatter_pass``) and the per-spectrum step they share
-(``_process_spectrum``); the refusal of a conversion nothing survived; the
+(``_process_spectrum``, or ``block_placing`` for many at a time, D100);
+the refusal of a conversion nothing survived; the
 per-region averages; and the finalize step that turns each unit's memmaps
 into an AnnData, parses it through spatialdata's ``TableModel`` and gives
 it its ``obs``, its per-spectrum statistics (``tic``, ``sum_sq``, ``nnz``,
@@ -16,9 +17,12 @@ its shapes and its TIC image (``_finalize_table``, ``_table_obs``,
 
 - Pass 1 resamples every spectrum onto the common mass axis, counts the
   entries each m/z column will hold and records which grid positions
-  carry a spectrum; pass 2 resamples again -- the strategy is
-  deterministic -- and scatters straight into memory-mapped CSC arrays
-  (``csc_assembly.CscAssembly``, shared with the sibling tables).
+  carry a spectrum. The rows it made are kept (``spill.RowSpill``) and
+  fill the memory-mapped CSC arrays (``csc_assembly.CscAssembly``, shared
+  with the sibling tables), so the source is read once (D98).
+- With sibling tables, or no disk to keep the rows on, there is a pass 2:
+  it reads and resamples again -- the strategy is deterministic -- and
+  scatters straight into the same arrays.
 - Each table is an AnnData over those memmaps and is written by
   spatialdata's own writer, so the matrix is never a scipy object in RAM
   and the on-disk layout is anndata's.
@@ -63,8 +67,10 @@ from ...metadata.schema import (
 )
 from .acquisition_frame import element_transformations
 from .base_spatialdata_converter import BaseSpatialDataConverter
-from .csc_assembly import CscAssembly, index_dtype
+from .block_placing import place_in_blocks
+from .csc_assembly import CscAssembly, free_disk_bytes, index_dtype
 from .spectrum_statistics import RowStatistics, statistics_block
+from .spill import BATCH_ENTRIES, RowSpill
 
 logger = logging.getLogger(__name__)
 
@@ -201,6 +207,29 @@ class _TableUnit:
         self.n_cols = int(n_cols)
         #: The per-row statistics, created once the row count is known.
         self.statistics: Optional[RowStatistics] = None
+        #: The rows kept from the first read, when there is to be no second.
+        self.spill: Optional[RowSpill] = None
+
+    def keep_rows(self, spill: RowSpill) -> None:
+        """Keep every counted row in ``spill``, so the source is read once.
+
+        The statistics are then taken as the rows come by, one entry per
+        grid position until :meth:`finish_counting` decides the rows.
+        """
+        self.spill = spill
+        self.statistics = RowStatistics(self.n_grid, self.n_cols)
+
+    def forget_rows(self) -> None:
+        """Drop the rows kept so far; a second read will bring them again."""
+        if self.spill is not None:
+            self.spill.release()
+        self.spill = None
+        # Once the rows are decided, the second read takes one entry per row.
+        self.statistics = (
+            None
+            if self.row_of_grid is None
+            else RowStatistics(self.n_rows, self.n_cols)
+        )
 
     def count(
         self,
@@ -225,6 +254,9 @@ class _TableUnit:
         self.occupancy[grid] = True
         self.measured[grid] = True
         self.tic.reshape(-1)[grid] += values.sum()
+        if self.spill is not None:
+            self.spill.add(grid, mz_indices, values)
+            self.record_statistics(grid, grid, values)
         if self.acquisition_order is not None:
             if order is None:
                 raise ValueError(
@@ -258,7 +290,10 @@ class _TableUnit:
         self.n_rows = int(self.kept_grid.size)
         self.assembly.n_rows = self.n_rows
         self.assembly.finish_counting()
-        self.statistics = RowStatistics(self.n_rows, self.n_cols)
+        if self.statistics is None:
+            self.statistics = RowStatistics(self.n_rows, self.n_cols)
+        else:
+            self.statistics = self.statistics.of_rows(self.kept_grid)
         n_dropped = self.n_grid - self.n_rows
         if n_dropped:
             # A measured spectrum left empty -- every peak below the
@@ -299,10 +334,20 @@ class _TableUnit:
             raise RuntimeError(f"{self.key}: the row layout is not decided yet")
         return int(self.row_of_grid[grid])
 
+    def place_kept_rows(self) -> None:
+        """Fill the matrix from the rows kept in the first read."""
+        if self.spill is None or self.row_of_grid is None:
+            raise RuntimeError(f"{self.key}: no rows were kept")
+        try:
+            self.spill.fill(self.assembly, self.row_of_grid)
+        finally:
+            self.spill.release()
+            self.spill = None
+
     def record_statistics(
         self, grid: int, row: int, values: NDArray[np.float64]
     ) -> None:
-        """Pass 2: take the statistics of the row about to be scattered.
+        """Take the statistics of a row whose values are in hand.
 
         A repeated position is skipped: its stored row is the sum of
         several spectra and exists only once the assembly merged them, so
@@ -402,7 +447,11 @@ def _disagreement(
 
 
 class StreamingSpatialDataConverter(BaseSpatialDataConverter):
-    """Convert MSI data to SpatialData in two passes over the source.
+    """Convert MSI data to SpatialData, each matrix built out of core.
+
+    Two passes, described first; since D98 the second one runs only with
+    sibling tables, or without the disk to keep pass 1's rows on. The
+    timings below are of the two-pass route.
 
     **Pass 1** resamples every spectrum onto the common mass axis, counts
     the entries each m/z column will hold and notes which grid positions
@@ -480,6 +529,8 @@ class StreamingSpatialDataConverter(BaseSpatialDataConverter):
         super().__init__(*args, **kwargs)
         #: Each plane's table, once the pre-scan has met the plane.
         self._units_by_plane: Dict[int, _TableUnit] = {}
+        #: Whether pass 1 is keeping its rows, so no second read is needed.
+        self._keeping_rows = False
 
         if use_csc is False:
             raise ConversionRefused(
@@ -816,19 +867,106 @@ class StreamingSpatialDataConverter(BaseSpatialDataConverter):
             order = frame.acquisition_order if ordered else None
             yield frame.coords, order, spectrum[0], spectrum[1], frame
 
-    def _process_spectra(self, state: ConversionState) -> None:
-        """Run both passes: count, size the arrays, scatter.
+    def _iter_placed_spectra(self, passes: Any, phase: str) -> Generator[
+        Tuple[Tuple[int, int, int], Optional[int], int, Any, Any, Any],
+        None,
+        None,
+    ]:
+        """The spectra of one pass, on the mass axis.
 
-        Overrides the base's single pass. The pre-scan is light -- the
-        same resampling as the main pass, no disk I/O -- and the 2x CPU
-        it costs is far less than the disk I/O of caching every spectrum
-        between the passes, which is what it replaced.
+        Yields ``(coords, order, n_peaks, mz_indices, values, frame)``, with
+        ``n_peaks`` the spectrum's size as read. Several threads do the
+        placing (``block_placing``), except when sibling tables are fed: a
+        frame record is only valid until the next one is read.
+        """
+        read = self._iter_pass_spectra(passes, phase)
+        if passes is not None or not self._resampling_config:
+            for coords, order, mzs, intensities, frame in read:
+                bins, values = self._process_spectrum(mzs, intensities)
+                yield coords, order, int(np.size(mzs)), bins, values, frame
+            return
+        for (coords, order), mzs, intensities, placed in place_in_blocks(
+            self._resampler,
+            ((item[:2], item[2], item[3]) for item in read),
+        ):
+            if placed is None:
+                placed = self._process_spectrum(mzs, intensities)
+            yield coords, order, int(np.size(mzs)), placed[0], placed[1], None
+
+    def _process_spectra(self, state: ConversionState) -> None:
+        """Count, size the arrays, fill them.
+
+        Overrides the base's single pass. The source is read once: pass 1
+        keeps its rows in column-ordered batches (``spill.RowSpill``) and
+        the arrays are filled from those (D98). It is read a second time
+        when sibling tables are fed from the same passes, or when the drive
+        has no room for the batches.
         """
         units: List[_TableUnit] = state.units
         passes = state.passes
 
         logger.info("Step 1/3: Pre-scan (counting entries per column)...")
-        self._count_pass(state)
+        self._keeping_rows = self._reads_once(passes)
+        try:
+            self._count_pass(state)
+            self._finish_writing_kept_rows(units)
+            self._size_and_fill(state)
+        finally:
+            for unit in units:
+                if unit.spill is not None:
+                    unit.spill.release()
+
+    @staticmethod
+    def _reads_once(passes: Any) -> bool:
+        """Whether pass 1 keeps its rows, so there is no second read.
+
+        Not when sibling tables are fed from the same passes: their sinks
+        place values in pass 2 as well, and need the frames again (D5).
+        """
+        return passes is None
+
+    def _write_kept_rows(self, units: List[_TableUnit]) -> None:
+        """Move the rows waiting in memory to disk, or stop keeping rows.
+
+        Without room for them and the matrix, the source is read a second
+        time instead, which needs disk for the matrix alone.
+        """
+        spills = [unit.spill for unit in units if unit.spill is not None]
+        needed = sum(spill.bytes_needed() for spill in spills)
+        free = free_disk_bytes(self.siblings.store_path().parent)
+        if free is not None and free <= needed:
+            self._stop_keeping_rows(units, "too little free disk")
+            return
+        try:
+            for spill in spills:
+                spill.write_batch()
+        except OSError as e:
+            self._stop_keeping_rows(units, str(e))
+
+    def _finish_writing_kept_rows(self, units: List[_TableUnit]) -> None:
+        """Wait for the last batches, whose errors have not been seen yet."""
+        try:
+            for unit in units:
+                if unit.spill is not None:
+                    unit.spill.finish_writing()
+        except OSError as e:
+            self._stop_keeping_rows(units, str(e))
+
+    def _stop_keeping_rows(self, units: List[_TableUnit], why: str) -> None:
+        """Fall back to a second read, and give the disk the rows took back."""
+        logger.info(
+            "The spectra cannot be kept after the first read (%s); the source "
+            "will be read a second time",
+            why,
+        )
+        self._keeping_rows = False
+        for unit in units:
+            unit.forget_rows()
+
+    def _size_and_fill(self, state: ConversionState) -> None:
+        """Everything after pass 1: size the arrays, then fill them."""
+        units: List[_TableUnit] = state.units
+        passes = state.passes
         # The pre-scan adds plane tables in the order it meets the planes;
         # the store lists them by plane.
         units.sort(key=lambda unit: -1 if unit.plane is None else unit.plane)
@@ -862,7 +1000,14 @@ class StreamingSpatialDataConverter(BaseSpatialDataConverter):
                 len(units),
                 len(set((self._region_map or {}).values())),
             )
-        self.siblings.refuse_a_full_disk((unit.assembly for unit in units), passes)
+        try:
+            self.siblings.refuse_a_full_disk((u.assembly for u in units), passes)
+        except ConversionRefused:
+            if not self._keeping_rows:
+                raise
+            # The kept rows take room the matrix could have.
+            self._stop_keeping_rows(units, "too little free disk")
+            self.siblings.refuse_a_full_disk((u.assembly for u in units), passes)
         self._finish_region_averages(state)
 
         for unit in units:
@@ -878,6 +1023,13 @@ class StreamingSpatialDataConverter(BaseSpatialDataConverter):
                 # A position measured twice is scattered twice into every
                 # table fed from these passes, not just the summed one.
                 passes.merge_duplicate_rows()
+
+        if self._keeping_rows:
+            logger.info("Step 3/3: Placing the kept spectra in the CSC arrays...")
+            for unit in units:
+                if unit.spill is not None:
+                    unit.place_kept_rows()
+            return
 
         logger.info("Step 3/3: Processing spectra and scattering to CSC...")
         self._scatter_pass(state)
@@ -1091,6 +1243,8 @@ class StreamingSpatialDataConverter(BaseSpatialDataConverter):
         # refusal tells its causes apart by comparing the dropped totals
         # with this one (see _why_nothing_survived).
         n_input_peaks = 0
+        # Entries kept in memory since the last batch went to disk.
+        waiting = 0
         # Empty spectra measured on a plane that has no table yet, by plane:
         # the table may come later, and its log counts them as measured.
         emptied_early: Dict[int, List[int]] = {}
@@ -1101,12 +1255,16 @@ class StreamingSpatialDataConverter(BaseSpatialDataConverter):
             desc="Pre-scan" if passes is None else "Pre-scan + sibling tables",
             unit="spectrum",
         ) as pbar:
-            for coords, order, mzs, intensities, frame in self._iter_pass_spectra(
-                passes, "count"
-            ):
+            for (
+                coords,
+                order,
+                n_peaks,
+                mz_indices,
+                values,
+                frame,
+            ) in self._iter_placed_spectra(passes, "count"):
                 x, y, z = coords
-                n_input_peaks += int(np.size(mzs))
-                mz_indices, values = self._process_spectrum(mzs, intensities)
+                n_input_peaks += n_peaks
                 nnz = int(mz_indices.size)
                 unit, grid = self._locate(units, x, y, z, create=nnz > 0)
                 if nnz == 0:
@@ -1132,7 +1290,14 @@ class StreamingSpatialDataConverter(BaseSpatialDataConverter):
                     # never writes -- explicit zeros, out of order, which
                     # scipy reports as a non-canonical matrix.
                     if unit is not None:
+                        if self._keeping_rows and unit.spill is None:
+                            new_folder = self.siblings.new_row_folder
+                            unit.keep_rows(RowSpill(unit.n_cols, new_folder))
                         unit.count(grid, mz_indices, values, order)
+                        waiting += nnz
+                        if self._keeping_rows and waiting >= BATCH_ENTRIES:
+                            self._write_kept_rows(units)
+                            waiting = 0
 
                         # Behind the same check, and for the same reason
                         # the per-table average is taken over rows: the
@@ -1219,11 +1384,10 @@ class StreamingSpatialDataConverter(BaseSpatialDataConverter):
             desc="Scatter to CSC" if passes is None else "Scatter to CSC + siblings",
             unit="spectrum",
         ) as pbar:
-            for coords, _, mzs, intensities, frame in self._iter_pass_spectra(
+            for coords, _, _, mz_indices, values, frame in self._iter_placed_spectra(
                 passes, "scatter"
             ):
                 x, y, z = coords
-                mz_indices, values = self._process_spectrum(mzs, intensities)
                 unit, grid = self._locate(units, x, y, z)
 
                 # Table row for this grid position -- not the grid index

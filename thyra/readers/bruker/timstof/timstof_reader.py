@@ -14,7 +14,18 @@ import sqlite3
 import uuid
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Callable, Dict, Generator, List, Optional, Tuple, Union, cast
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Generator,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+    cast,
+)
 
 import numpy as np
 from numpy.typing import NDArray
@@ -68,6 +79,7 @@ from .sdk.sdk_functions import (
     SDKFunctions,
     sum_scans_per_index,
 )
+from .tsf_blocks import TsfBlocks, UnsupportedTsf
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +101,9 @@ _WHOLE_M = " AND ".join(
 # session logs.  Keys are the resolved data_path strings; entries
 # never get cleared (process lifetime is short enough).
 _NO_CALIBRATION_WARNED: set = set()
+
+#: Frames whose raster position is fetched by one query.
+_POSITIONS_AT_ONCE = 1024
 
 # The unit of 1/K0 as PSI-MS names it; the same strings the Bruker
 # metadata extractor reports, so the store and the schema block agree.
@@ -284,6 +299,28 @@ def _frame_position_row(cursor: Any, frame_id: int) -> Optional[Tuple[Any, ...]]
         return None if row is None else (row[0], row[1], 0)
     found: Optional[Tuple[Any, ...]] = cursor.fetchone()
     return found
+
+
+def _frame_position_rows(
+    cursor: Any, first: int, stop: int
+) -> Dict[int, Tuple[Any, ...]]:
+    """:func:`_frame_position_row` for the frames ``first`` to ``stop - 1``."""
+    where = "FROM MaldiFrameInfo WHERE Frame >= ? AND Frame < ? ORDER BY rowid"
+    try:
+        cursor.execute(
+            f"SELECT Frame, XIndexPos, YIndexPos, RegionNumber {where}",  # nosec B608
+            (first, stop),
+        )
+    except sqlite3.OperationalError:
+        cursor.execute(
+            f"SELECT Frame, XIndexPos, YIndexPos, 0 {where}",  # nosec B608
+            (first, stop),
+        )
+    rows: Dict[int, Tuple[Any, ...]] = {}
+    for frame, *position in cursor.fetchall():
+        # The first row of a frame, as a query for that frame alone gives.
+        rows.setdefault(frame, tuple(position))
+    return rows
 
 
 def _optional_float(value: Any) -> Optional[float]:
@@ -978,6 +1015,9 @@ class BrukerReader(BrukerBaseMSIReader):
 
     selects_regions = True
 
+    #: The last run of positions fetched: first frame, end, rows by frame.
+    _position_run: Tuple[int, int, Dict[int, Tuple[Any, ...]]] = (0, 0, {})
+
     def __init__(
         self,
         data_path: Path,
@@ -1069,8 +1109,6 @@ class BrukerReader(BrukerBaseMSIReader):
             # acquisition with no raster is not going to be converted
             # whatever any of that finds.
             self._refuse_an_acquisition_with_no_raster()
-            # Ahead of the library opening the .d (issue #518).
-            self._refuse_a_folder_the_library_cannot_write()
 
         # Read calibration metadata
         self._calibration_metadata = self._read_calibration_metadata()
@@ -1081,14 +1119,21 @@ class BrukerReader(BrukerBaseMSIReader):
 
         # Initialize SDK + connections.  In metadata-only mode we
         # skip the SDK (no DLL load, no open_file) since all metadata
-        # reads come from the sqlite database.
-        if not self._metadata_only:
+        # reads come from the sqlite database.  A TSF that Thyra can read
+        # by itself needs no SDK either (D99).
+        self.dll_manager = None
+        self.sdk = None
+        self.handle = None
+        self._why_library: Optional[str] = None
+        self._tsf: Optional[TsfBlocks] = self._open_tsf_blocks()
+        if self._tsf is not None:
+            logger.info("Reading the TSF file directly, without Bruker's library")
+        elif not self._metadata_only:
+            # Ahead of the library opening the .d (issue #518).
+            self._refuse_a_folder_the_library_cannot_write()
             self._initialize_sdk()
             self._confirm_applied_calibration()
         else:
-            self.dll_manager = None
-            self.sdk = None
-            self.handle = None
             logger.debug(
                 "BrukerReader: metadata_only=True, skipping SDK initialization"
             )
@@ -1514,6 +1559,24 @@ class BrukerReader(BrukerBaseMSIReader):
             applied["calibration"] = f"analysis.{self.file_type}"
         return applied
 
+    def _open_tsf_blocks(self) -> Optional[TsfBlocks]:
+        """Thyra's own reader for this file, or ``None`` to use the library.
+
+        ``None`` for a TDF, for a metadata-only reader, and for a TSF the
+        own reader cannot read exactly; :attr:`_why_library` then says why.
+        """
+        if self._metadata_only or self.file_type != "tsf":
+            return None
+        state_id = (self._calibration_metadata or {}).get("calibration_id")
+        try:
+            if not getattr(self, "_applied_calibration_known", True):
+                raise UnsupportedTsf("which calibration applies could not be read")
+            return TsfBlocks(self.data_path, state_id)
+        except UnsupportedTsf as e:
+            self._why_library = str(e)
+            logger.info(f"Reading this TSF with Bruker's library, because {e}")
+            return None
+
     def _initialize_sdk(self) -> None:
         """Initialize the Bruker SDK with error handling."""
         try:
@@ -1548,7 +1611,12 @@ class BrukerReader(BrukerBaseMSIReader):
 
         except Exception as e:
             logger.error(f"Failed to initialize SDK: {e}")
-            raise SDKError(f"Failed to initialize Bruker SDK: {e}") from e
+            why = (
+                f". This TSF file needs Bruker's library because {self._why_library}"
+                if getattr(self, "_why_library", None)
+                else ""
+            )
+            raise SDKError(f"Failed to initialize Bruker SDK: {e}{why}") from e
 
     def _initialize_database(self) -> None:
         """Initialize database connection with optimizations."""
@@ -2271,10 +2339,11 @@ class BrukerReader(BrukerBaseMSIReader):
         """
         tally = DropTally(logger, "frames whose spectrum could not be read")
         n_seen = 0
+        read = self._spectrum_source()
         for frame_id, coords in self._iter_frames():
             n_seen += 1
             try:
-                mzs, intensities = self._read_frame_spectrum(frame_id)
+                mzs, intensities = read(frame_id)
                 # Apply intensity threshold filtering if configured
                 mzs, intensities = self._apply_intensity_filter(mzs, intensities)
             except Exception as e:
@@ -2283,6 +2352,52 @@ class BrukerReader(BrukerBaseMSIReader):
             if mzs.size > 0 and intensities.size > 0:
                 yield coords, frame_id, mzs, intensities
         tally.summarise(n_seen)
+
+    def _spectrum_source(self) -> Callable[[int], Tuple[NDArray, NDArray]]:
+        """What the frame loop reads its spectra with.
+
+        Bruker's library is asked one frame at a time. Thyra's own TSF
+        reader is given every frame the loop will ask for, so its threads
+        unpack the next ones while the loop works on this one. The loop
+        may skip a frame but asks in the same order.
+        """
+        tsf = getattr(self, "_tsf", None)
+        if tsf is None:
+            return self._read_frame_spectrum
+        stream = tsf.stream(self._frame_ids_to_read()[0])
+
+        def read(frame_id: int) -> Tuple[NDArray, NDArray]:
+            try:
+                for streamed_id, found in stream:
+                    if streamed_id == frame_id:
+                        break
+                else:
+                    found = None
+            except Exception as e:
+                logger.warning(f"Reading ahead stopped ({e}); reading on without it")
+                found = None
+            if isinstance(found, Exception):
+                raise found
+            if found is None:
+                # The stream is over, but the frames after it are not lost.
+                return self._read_frame_spectrum(frame_id)
+            return cast(Tuple[NDArray, NDArray], found)
+
+        return read
+
+    def _frame_ids_to_read(self) -> Tuple[Sequence[int], int]:
+        """The ids the frame loop goes through, in order, and how many."""
+        if self._region_frame_ids is not None:
+            frame_ids: Sequence[int] = sorted(self._region_frame_ids)
+            return frame_ids, len(frame_ids)
+        # Use actual frame IDs from MaldiFrameInfo when available,
+        # rather than assuming sequential 1..N. This handles .d files
+        # where frame IDs are non-contiguous (e.g., region-split files).
+        maldi_frame_ids = self._get_maldi_frame_ids()
+        if maldi_frame_ids is not None:
+            return maldi_frame_ids, len(maldi_frame_ids)
+        total = self._get_frame_count()
+        return range(1, total + 1), total
 
     def _iter_frames(
         self,
@@ -2299,20 +2414,7 @@ class BrukerReader(BrukerBaseMSIReader):
         frame handed out.
         """
         self._warn_if_positions_mix_ms_levels()
-        if self._region_frame_ids is not None:
-            frame_ids: Any = sorted(self._region_frame_ids)
-            total = len(frame_ids)
-        else:
-            # Use actual frame IDs from MaldiFrameInfo when available,
-            # rather than assuming sequential 1..N. This handles .d files
-            # where frame IDs are non-contiguous (e.g., region-split files).
-            frame_ids = self._get_maldi_frame_ids()
-            if frame_ids is not None:
-                total = len(frame_ids)
-            else:
-                total = self._get_frame_count()
-                frame_ids = range(1, total + 1)
-
+        frame_ids, total = self._frame_ids_to_read()
         coordinate_offsets = self._get_coordinate_offsets()
         tally = DropTally(logger, "frames with no usable coordinates")
         for frame_id in frame_ids:
@@ -3493,7 +3595,7 @@ class BrukerReader(BrukerBaseMSIReader):
 
             # Check if this is MALDI data
             try:
-                result = _frame_position_row(cursor, frame_id)
+                result = self._frame_position(cursor, frame_id)
                 if result:
                     # A position or region number that is text, NULL or
                     # not a whole number places the frame nowhere: it is
@@ -3522,6 +3624,21 @@ class BrukerReader(BrukerBaseMSIReader):
         except Exception as e:
             logger.warning(f"Error getting coordinates for frame {frame_id}: {e}")
             return None
+
+    def _frame_position(
+        self, cursor: sqlite3.Cursor, frame_id: int
+    ) -> Optional[Tuple[Any, ...]]:
+        """:func:`_frame_position_row`, fetched for a run of frames at a time.
+
+        The frame loop asks in rising order, and one query for the next
+        thousand frames costs little more than one for a single frame.
+        """
+        first, stop, rows = self._position_run
+        if not first <= frame_id < stop:
+            first, stop = frame_id, frame_id + _POSITIONS_AT_ONCE
+            rows = _frame_position_rows(cursor, first, stop)
+            self._position_run = (first, stop, rows)
+        return rows.get(frame_id)
 
     def get_frame_id_by_coordinates(self, x: int, y: int, z: int = 0) -> Optional[int]:
         """Get frame ID for given coordinates.
@@ -3592,15 +3709,15 @@ class BrukerReader(BrukerBaseMSIReader):
             logger.warning(f"Error reading spectrum for frame {frame_id}: {e}")
             return None
 
-    def _read_frame_spectrum(
-        self, frame_id: int
-    ) -> Tuple[NDArray[np.float64], NDArray[np.float64]]:
-        """Read one frame through the SDK with the hints it needs.
+    def _read_frame_spectrum(self, frame_id: int) -> Tuple[NDArray, NDArray]:
+        """Read one frame, directly for a TSF or through the SDK.
 
         The frame id is the 1-based ``Frames.Id`` and is handed to the SDK
         unchanged. ``NumPeaks`` sizes the buffer; for TDF the frame's
         ``NumScans`` is required so the whole mobility ramp is read.
         """
+        if getattr(self, "_tsf", None) is not None:
+            return cast(TsfBlocks, self._tsf).read(frame_id)
         buffer_size_hint = self._num_peaks_cache.get(frame_id)
         num_scans = self._frame_num_scans(frame_id) if self.file_type == "tdf" else None
         sdk, handle = self._library()
@@ -3710,6 +3827,7 @@ class BrukerReader(BrukerBaseMSIReader):
 
         logger.debug("Closing Bruker reader")
 
+        self._tsf = None
         try:
             # Close SDK handle
             sdk = getattr(self, "sdk", None)

@@ -65,9 +65,9 @@ thyra input.imzML output.zarr --pixel-size 50
 
 ### "Bruker SDK is not supported on macOS"
 
-Thyra cannot read Bruker timsTOF data on a Mac. Convert it on a Windows or
-Linux computer, then copy the `.zarr` result to your Mac. The result opens
-anywhere.
+This file needs Windows or Linux: see
+[What works on which computer](install.md#what-works-on-which-computer).
+Convert it there, then copy the `.zarr` result to your Mac.
 
 On Windows or Linux, an error about the Bruker SDK means the copy of Bruker's
 library that comes with Thyra did not load. Reinstall Thyra, and if the error

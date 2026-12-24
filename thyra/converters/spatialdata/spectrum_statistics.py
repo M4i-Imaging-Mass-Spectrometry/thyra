@@ -151,6 +151,18 @@ class RowStatistics:
         self.max_intensity[row] = top if (top > 0.0 or k >= self.n_bins) else 0.0
         self.median_all[row] = median_over_all_bins(values, self.n_bins)
 
+    def of_rows(self, rows: NDArray[np.int64]) -> "RowStatistics":
+        """These statistics for ``rows`` only, in that order.
+
+        For statistics taken before the rows were decided, one entry per
+        grid position.
+        """
+        kept = RowStatistics(0, self.n_bins)
+        kept.n_rows = int(rows.size)
+        for name in ("sum_sq", "nnz", "max_intensity", "median_all"):
+            setattr(kept, name, getattr(self, name)[rows])
+        return kept
+
     def recompute_rows(
         self, matrix: Any, rows: NDArray[np.int64], chunk_entries: Optional[int] = None
     ) -> None:

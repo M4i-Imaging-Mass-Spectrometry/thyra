@@ -48,6 +48,11 @@ def test_a_lone_region_is_placed_from_where_the_raster_starts() -> None:
         result.cell_corners(3, 0), _cell(matrix, 3, 0), rtol=1e-6
     )
     assert result.cell_corners(0, 0) is None  # no spot at raster x 97
+    xs, ys = (a.ravel() for a in np.meshgrid(np.arange(-1, 8), np.arange(-1, 8)))
+    measured, corners = result.cells_corners(xs, ys)
+    alone = [result.cell_corners(int(x), int(y)) for x, y in zip(xs, ys)]
+    assert measured.tolist() == [i for i, c in enumerate(alone) if c is not None]
+    np.testing.assert_array_equal(corners, [alone[i] for i in measured])
 
 
 def test_every_region_is_placed_by_the_one_matrix() -> None:

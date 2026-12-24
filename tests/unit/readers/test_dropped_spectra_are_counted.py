@@ -98,6 +98,7 @@ class TestTheFrameLoopUsesIt:
                 frame_id
             ),
         )
+        stub._frame_ids_to_read = lambda: BrukerReader._frame_ids_to_read(stub)
         return lambda: BrukerReader._iter_frames(stub)
 
     def test_three_missing_of_five_warn_once_and_summarise_once(self, thyra_logs):

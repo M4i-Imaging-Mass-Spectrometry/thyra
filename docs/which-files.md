@@ -6,7 +6,7 @@ in the table, and it recognises the format by itself.
 | Your instrument | Point Thyra at | Windows | Linux | macOS |
 |---|---|---|---|---|
 | Any instrument that exports imzML | the `.imzML` file | yes | yes | yes |
-| Bruker timsTOF | the folder ending in `.d` | yes | yes | no |
+| Bruker timsTOF | the folder ending in `.d` | yes | yes | [some](install.md#what-works-on-which-computer) |
 | Bruker solariX | the folder ending in `.d` | yes | yes | yes |
 | Bruker rapifleX | the acquisition folder | yes | yes | yes |
 | Waters (MassLynx) | the folder ending in `.raw` | yes | yes | no |

@@ -56,7 +56,8 @@ import pandas as pd
 import zarr
 from anndata import AnnData
 from numpy.typing import NDArray
-from shapely.geometry import Polygon, box
+from shapely import polygons
+from shapely.geometry import box
 from spatialdata import SpatialData
 from spatialdata.models import ShapesModel
 from spatialdata.transformations import Identity
@@ -1339,19 +1340,18 @@ class BaseSpatialDataConverter(BaseMSIConverter, ABC):
             # (D31), a parallelogram when the photo is rotated against the
             # stage, or the stretch over the Areas' box. A region with no
             # Area is placed by that matrix too (#520).
-            cell_corners = getattr(alignment, "cell_corners", None)
+            cells_corners = getattr(alignment, "cells_corners", None)
             matrix = getattr(alignment, "cell_to_image", None)
 
-            valid_indices = []
-            for i in range(len(adata)):
+            kept: List[int] = []
+            placed_one_by_one = range(len(adata))
+            if matrix is not None and cells_corners is not None:
+                measured, corners = cells_corners(raster_x, raster_y)
+                geometries = polygons(corners)
+                kept = measured.tolist()
+                placed_one_by_one = range(0)
+            for i in placed_one_by_one:
                 rx, ry = int(raster_x[i]), int(raster_y[i])
-                if matrix is not None and cell_corners is not None:
-                    corners = cell_corners(rx, ry)
-                    if corners is not None:
-                        geometries.append(Polygon(corners))
-                        valid_indices.append(i)
-                    continue
-
                 img_coords = alignment.transform_point(rx, ry)
 
                 if img_coords is not None:
@@ -1369,10 +1369,11 @@ class BaseSpatialDataConverter(BaseMSIConverter, ABC):
                         iy + half_y,
                     )
                     geometries.append(pixel_box)
-                    valid_indices.append(i)
+                    kept.append(i)
                 # Skip positions without spectra - empty grid cells
 
-            n_skipped = len(adata) - len(valid_indices)
+            valid_indices = kept
+            n_skipped = len(adata) - len(kept)
             if n_skipped > 0:
                 logger.info(
                     f"Created {len(geometries)} shapes using optical alignment "
