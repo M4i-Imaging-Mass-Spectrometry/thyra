@@ -66,7 +66,8 @@ writes it, the mobility is kept as its own table. In processed mode, as
 TIMSCONVERT writes it, add `--mobility-grid` for that table, and
 `--pixel-size`, which TIMSCONVERT does not write.
 
-Thyra reads timsTOF and Waters data on Windows and Linux; everything else
+Thyra reads Waters data and timsTOF data with ion mobility on Windows and
+Linux; everything else, including most timsTOF data without ion mobility,
 also works on macOS. Shimadzu support is in development: until then, export
 imzML from IMAGEREVEAL MS.
 

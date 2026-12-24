@@ -281,10 +281,10 @@ cross-modal work and not used by Thyra.
 
 ### Platform requirements
 
-!!! warning "Bruker timsTOF data needs Windows or Linux"
-    This is a Bruker timsTOF dataset. Thyra reads it with Bruker's own
-    library, which comes with Thyra for Windows and Linux. A Mac cannot read
-    it: see [Troubleshooting](troubleshooting.md#bruker-sdk-is-not-supported-on-macos).
+!!! note "This dataset converts on any computer"
+    It is a Bruker timsTOF dataset recorded without ion mobility, which Thyra
+    reads by itself. Data with ion mobility needs Windows or Linux: see
+    [What works on which computer](install.md#what-works-on-which-computer).
 
     If you only need to verify that Thyra works, [Part 1](#part-1-a-five-minute-check-with-synthetic-data)
     runs on any computer.

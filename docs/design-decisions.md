@@ -8298,3 +8298,148 @@ compression converted with wrong values and is now refused.
 compression, other than its group's, is not caught: only spectrum 0 is
 checked, as for precision (D64). The real run measured is in processed
 mode; a continuous zlib export is covered by the unit tests only.
+
+## D97. The source is read once, and its rows wait on disk
+
+**Status:** Implemented (2026-12-24). Amends D11: a conversion without
+sibling tables reads the source once instead of twice.
+
+**Decision.** Pass 1 keeps the rows it makes. They are gathered into batches
+of 4 million entries, each batch is sorted by column and written to a scratch
+folder next to the output, and once every column's size is known the batches
+fill the memory-mapped arrays (`spill.RowSpill`). A conversion whose batches
+fit in one never writes any. The source is still read twice when sibling
+tables are fed from the same passes (D5), and when the drive has no room for
+the batches beside the matrix.
+
+**Why.** Pass 2 read, calibrated and binned every spectrum again to get values
+pass 1 had already held.
+
+**How it stays the same store.** Batches hold their rows in the order they
+were read, and are placed in that order, so every column receives its entries
+in the order pass 2 would have brought them. The per-row statistics (D90) are
+taken as the rows come by.
+
+**Measured.** A timsTOF fleX TSF run cut to 75,000 pixels (99 million
+entries), 16 threads, warm, mean of three: 44.0 s before, 27.8 s after. The
+stores are byte-identical but for the timestamp, there and on three other
+files, one of them a TDF.
+
+**Alternatives considered.**
+
+- Sort the batches by m/z with a dataframe library (Polars). Not taken: the
+  bins are already small whole numbers, so scipy's counting transpose orders
+  them without comparing. On a 4-million-entry batch it takes 34 ms on one
+  thread; Polars took 108 ms on one and 35 ms on eight.
+- Keep everything in memory. Not taken: the matrix of the full run is 14 GB.
+
+**Known limits.** The batches need about as much free disk as the matrix, for
+as long as the conversion runs. A batch waits in memory before it is written,
+which costs a few hundred megabytes over the two-read route.
+
+## D98. TSF spectra are read without Bruker's library
+
+**Status:** Implemented (2026-12-24).
+
+**Decision.** Thyra reads the line spectra of an `analysis.tsf_bin` itself
+(`readers/bruker/timstof/tsf_blocks.py`) and turns digitiser indices into m/z
+with the constants the acquisition stores. It does so only for a file it can
+read exactly. Any other TSF, and every TDF, goes through Bruker's library as
+before.
+
+**Why.** Bruker publishes no library for macOS, so no timsTOF data could be
+converted there. And reading was one frame at a time through one handle:
+the library, tried from 8 threads, hung.
+
+**The calibration.** Model 1 is the time-of-flight equation published in
+libpappsomspp's `mzcalibrationmodel1.cpp`. The code here is written from the
+equation; none was copied. Constants of the analysis database are corrected
+to each frame's two temperatures; those of a `calibration.sqlite` state are
+stored per frame and are not. Which state applies follows the rule Thyra
+already used to name it.
+
+**What goes to the library instead.** Calibration model 2, for which no
+published equation was found: model 1's is up to 1.1 ppm off on such a file.
+Also a file whose `GlobalMetadata` states another compression or peak widths,
+a frame or state that is missing or not numeric, and a file whose first
+spectrum does not decode to rising m/z. On macOS those files are refused, and
+the message says why the library is needed.
+
+**Measured** against Bruker's library:
+
+| | peaks compared | intensities | worst m/z difference |
+|---|---|---|---|
+| timsTOF fleX, 75,000 pixels, analysis database's calibration | 99,069,664 | identical | 8.9e-10 ppm |
+| the whole run (918,855 pixels), 1,500 of them, `calibration.sqlite` state | 1,920,793 | identical | 6.7e-10 ppm |
+| a second instrument, 276 pixels, C2 and C4 in use | 74,188 | identical | 1.6e-9 ppm |
+
+The stores are byte-identical but for the timestamp.
+
+**Compared with `pytsf`.** `pytsf` 1.0.0 (MIT, numpy and zstandard) also reads
+TSF files without Bruker's library, on any system. It was tried on the same
+files, against the same library:
+
+| | Thyra (`tsf_blocks`) | `pytsf` 1.0.0 |
+|---|---|---|
+| Line spectrum intensities | identical | identical |
+| m/z, 20,000-pixel fleX file | within 1e-9 ppm | file refused; 0.75 ppm with a two-point fit forced |
+| m/z, 276-pixel file | within 2e-9 ppm | 0.07 ppm median, 0.88 ppm worst |
+| m/z, file with model 2 | left to the library | 0.71 ppm median, 1.3 ppm worst |
+| m/z, whole fleX run, recalibrated state applied | within 1e-9 ppm | not applied, so 43 ppm median, 59 ppm worst (two-point fit forced) |
+| Temperature of each frame | corrected | one calibration for the run |
+| Pixels/s, 1 thread | 29,300 | 24,100 |
+| Pixels/s, 4 threads | 50,700 | not offered |
+| Peak memory while reading | 207 MB (1 thread), 430 MB (4) | 53 MB |
+| Profile spectra, peak widths, TDF | no | yes |
+
+Bruker's library reads 16,200 pixels/s on the same file. The difference in
+m/z is one of purpose. `pytsf` fits a published equation to the calibration
+points the file records, and says it agrees with the library to about 1 ppm.
+It needs three points, and the fleX run records two, so it does not open it.
+
+Thyra does not depend on it because a store must hold the m/z the library
+gives, recalibrated state included, whichever computer made it. On the fleX
+run that state moves the peaks by tens of ppm, more than a mass bin. For the
+files only `pytsf` can read without the library, about 1 ppm is well inside
+the width of a mass bin. Offering it on macOS for model 2 and TDF would be a
+separate decision, since the store would then have to say so.
+
+**Known limits.** Not run on a Mac: the tests use a synthetic file on every
+system CI covers, but no real acquisition has been read there. Two
+instruments have been compared. Peak widths have not been seen in a file.
+
+## D99. Spectra are binned a block at a time, on a few threads
+
+**Status:** Implemented (2026-12-24). Applies to nearest-neighbour binning of
+every format, in a conversion without sibling tables fed from the same passes.
+
+**Decision.** Consecutive spectra are gathered into blocks of about 131,000
+peaks, up to three threads place a block each, and the results come out one
+spectrum at a time in the order read (`block_placing.py`). A TSF read by D98
+is also read ahead by up to four threads. One thread still counts and keeps
+the rows.
+
+**Why.** After D97 and D98, placing one spectrum at a time was half of the
+run, most of it the fixed cost of numpy calls on arrays of a thousand entries.
+Threads could not help with that; arrays a hundred times longer let them.
+
+**How it stays the same store.** Only ordinary spectra are placed in a block.
+One with a peak outside the range, an unusable intensity or m/z values that
+fall goes through the per-spectrum step, which counts and reports those. Sums
+within a bin run over the same values in the same order. A source that gives
+every spectrum the same m/z values keeps the per-spectrum route, whose cached
+mapping is cheaper.
+
+**Measured.** The 75,000-pixel file of D97, on battery: 22.4 s with D97 and
+D98, 13.7 s with this. Byte-identical but for the timestamp. The whole run
+(918,855 pixels, 1.17 billion entries) converts in 190 s, on battery.
+
+**Memory.** The process shows a peak of 21.6 GB on the whole run, nearly all of
+it pages of the scratch files, which the system takes back when it needs them.
+Limited to 6 GB in all, page cache included and no swap, the same run
+completes in 211 s.
+
+**Alternatives considered.** Processes instead of threads. Not taken: on
+Windows and macOS each one starts by importing the caller's script, which
+fails unless that script is guarded, and the gain over threads was small once
+the work came in blocks.
