@@ -8299,7 +8299,103 @@ compression, other than its group's, is not caught: only spectrum 0 is
 checked, as for precision (D64). The real run measured is in processed
 mode; a continuous zlib export is covered by the unit tests only.
 
-## D97. The source is read once, and its rows wait on disk
+## D97. A timsTOF store's 1/K0 are corrected for the tunnel pressure, and it says so
+
+**Status:** Implemented (2026-12-23), issue #598 (point 3). Amends D66.
+Stored 1/K0 change for a TDF without an applied `calibration.sqlite` state.
+No schema version change.
+
+**Decision.**
+
+- **Without a state, the library corrects.** With the recalibrated state on
+  (the default), a TDF is opened with Bruker's per-frame pressure
+  compensation (`tims_open_v2`, strategy 2). When a state is applied, the
+  library takes the state's rows as they are, so that store does not change.
+- **`--no-recalibrated` corrects nothing**, as before. It is the way to the
+  uncorrected values, so there is no new option.
+- **The library is asked only when the record is sound**: every frame has a
+  pressure, its polarity has a reference and a factor in `CalibrationInfo`,
+  and no frame would move by more than 10 %. Any other file is opened as
+  before and stays uncorrected, and a `WARNING` gives the reason. A sound
+  record that moves no frame needs no correction and gets no warning.
+- **The store says which it holds.** `uns["mobility_axis"]["calibration"]`
+  gains `pressure_compensation`. `"per_frame"`: the library corrected each
+  frame, or every row of the applied state is the analysis database's row
+  corrected for that frame's pressure. `"none"`: neither. Absent: the state's
+  rows are something else, such as a new mobility calibration, or they
+  changed and the file lacks the pressures needed to tell.
+- **Frames that share a row are converted one by one** when their corrections
+  differ, by the path D66 made for frames with rows of their own.
+- `coefficients` stay the row as stored. A state's row holds the correction;
+  the analysis database's does not. `n_frame_calibrations` still counts rows.
+
+**Why.** Issue #598 found the 1/K0 of a TIMSCONVERT export about 2 % above
+the `.d` route and took the Bruker reader to correct nothing. That held only
+for a folder without `calibration.sqlite`. With one, the default conversion
+was already corrected per frame. So two timsTOF stores could differ by up to
+3 % in 1/K0, and in collision cross section, by whether a side file had been
+written, and neither said so.
+
+**Measured** with the bundled Windows library on nine real TDF runs (315 to
+71,249 frames).
+
+- `tims_open` equals `tims_open_v2` with no compensation, bit for bit, on the
+  first and the last frame of all nine.
+- Six runs hold a `calibration.sqlite`. With its state applied, the strategy
+  changes nothing. The state holds one TIMS row for each distinct frame
+  pressure (101 to 5,021 rows).
+- On those six runs (66,183 frames) every row is the analysis database's row
+  with `C6` and `C7` divided by
+  `1 + factor / 100 * (reference pressure - frame pressure)`, to 2.3e-7. The
+  reference and the factor are `MobilitiyReferencePressure` and
+  `MobilitiyPressureCompensationFactor` (the vendor's spelling). No other
+  coefficient moves.
+- Of the three runs without the file, two have a sound record. The library
+  multiplies their 1/K0 by the same divisor, to 2.2e-16 on 60 frames each: by
+  1.0240 to 1.0267 on the run of issue #598, and by less than 1.0001 on the
+  other, whose factor is 3 instead of 50. No m/z moves.
+- The third (acquisition software 2.0, 2020) has no `Pressure` column and no
+  reference. The library would correct it by a funnel gauge relative to its
+  own first frame, by up to 0.3 %. That is drift, not a level that can be
+  compared between runs, so it stays uncorrected.
+- The run of issue #598 converted before and after: the summed table is
+  identical, and the heatmap holds the same current. Its strongest 1/K0
+  channel moves from 1.047 to 1.074. The issue gives 1.072 for the imzML
+  route. A run with a state gives the same store, its timestamp
+  and the new key aside.
+- Edited copies of `synthetic_tims.d`, asked for the correction: without the
+  reference, or without `CalibrationInfo`, the library fails to open the
+  file. Without the factor it crashes. A frame with no pressure is left
+  uncorrected among corrected ones. A pressure of 0 multiplies that frame's
+  1/K0 by 2.36. These are why the record is checked first.
+
+**How.** The check and, with a state, the comparison of its rows (tolerance
+1e-6) read the two databases only, so a `metadata_only` reader records the
+same as a conversion. Two exceptions: the library disagrees about which state
+is applied (D66), or it does not make the correction it is asked for. The
+second is said once at `WARNING`, and the store says `"none"`.
+
+**What changes in a store.** For a TDF with no applied state and a sound
+record: `uns["mobility_axis"]["values"]`, the heatmap's `mobility_edges` and
+counts, the mobility table's `mobility`, `ccs` and binning, and the MS/MS
+table's `precursor_mobility` (the first frame's, as in D66). A stated
+mobility range (`--mobility-min`, `--mobility-max`) now selects on corrected
+values. The declared acquisition range (`acq_range`) stays as the file gives
+it, uncorrected. The summed table, its m/z and the images do not change. The
+`calibration` block of every TDF gains the new key where the Decision gives it
+a value.
+
+**Alternatives.**
+
+- "Only record it." The stores would still not compare. This was the first
+  form of this entry.
+- "Correct with `--no-recalibrated` too." It would leave no way to the values
+  as acquired.
+- "Let the library correct the runs without a reference." See the third run.
+- "Record it for imzML too." Not done: whether an export states its
+  correction was not checked.
+
+## D98. The source is read once, and its rows wait on disk
 
 **Status:** Implemented (2026-12-24). Amends D11: a conversion without
 sibling tables reads the source once instead of twice.
@@ -8321,7 +8417,8 @@ in the order pass 2 would have brought them. The per-row statistics (D90) are
 taken as the rows come by.
 
 **Measured.** A timsTOF fleX TSF run cut to 75,000 pixels (99 million
-entries), 16 threads, warm, mean of three: 44.0 s before, 27.8 s after. The
+entries), 16 threads, warm, mean of three: 1,710 pixels/s before (44.0 s),
+2,700 after (27.8 s). The
 stores are byte-identical but for the timestamp, there and on three other
 files, one of them a TDF.
 
@@ -8333,11 +8430,18 @@ files, one of them a TDF.
   thread; Polars took 108 ms on one and 35 ms on eight.
 - Keep everything in memory. Not taken: the matrix of the full run is 14 GB.
 
-**Known limits.** The batches need about as much free disk as the matrix, for
-as long as the conversion runs. A batch waits in memory before it is written,
-which costs a few hundred megabytes over the two-read route.
+**When the disk is short.** The source is read a second time if the drive
+lacks the room for the next batch, if writing one fails (a quota does not show
+in the free space), or if the matrix would fit only without the batches, which
+are removed first. The batches share four files, so their number is not
+limited by how many files a process may open, and a batch lists only the
+columns it fills, so a wide mass axis costs it nothing.
 
-## D98. TSF spectra are read without Bruker's library
+**Known limits.** The batches take about a third more disk than the matrix,
+beside it, for as long as the conversion runs. A batch waits in memory before
+it is written, which costs a few hundred megabytes over the two-read route.
+
+## D99. TSF spectra are read without Bruker's library
 
 **Status:** Implemented (2026-12-24).
 
@@ -8408,18 +8512,18 @@ separate decision, since the store would then have to say so.
 system CI covers, but no real acquisition has been read there. Two
 instruments have been compared. Peak widths have not been seen in a file.
 
-## D99. Spectra are binned a block at a time, on a few threads
+## D100. Spectra are binned a block at a time, on a few threads
 
 **Status:** Implemented (2026-12-24). Applies to nearest-neighbour binning of
 every format, in a conversion without sibling tables fed from the same passes.
 
 **Decision.** Consecutive spectra are gathered into blocks of about 131,000
 peaks, up to three threads place a block each, and the results come out one
-spectrum at a time in the order read (`block_placing.py`). A TSF read by D98
+spectrum at a time in the order read (`block_placing.py`). A TSF read by D99
 is also read ahead by up to four threads. One thread still counts and keeps
 the rows.
 
-**Why.** After D97 and D98, placing one spectrum at a time was half of the
+**Why.** After D98 and D99, placing one spectrum at a time was half of the
 run, most of it the fixed cost of numpy calls on arrays of a thousand entries.
 Threads could not help with that; arrays a hundred times longer let them.
 
@@ -8430,14 +8534,35 @@ within a bin run over the same values in the same order. A source that gives
 every spectrum the same m/z values keeps the per-spectrum route, whose cached
 mapping is cheaper.
 
-**Measured.** The 75,000-pixel file of D97, on battery: 22.4 s with D97 and
-D98, 13.7 s with this. Byte-identical but for the timestamp. The whole run
-(918,855 pixels, 1.17 billion entries) converts in 190 s, on battery.
+**Around it.** Four smaller costs per pixel went at the same time. The
+batches of D98 are sorted and written by a thread beside the reading, and the
+matrix is filled by up to four threads, each its own range of columns. Bins
+are counted a million at a time. Raster positions are fetched a thousand per
+query. The pixel outlines are drawn in one call.
 
-**Memory.** The process shows a peak of 21.6 GB on the whole run, nearly all of
-it pages of the scratch files, which the system takes back when it needs them.
-Limited to 6 GB in all, page cache included and no swap, the same run
-completes in 211 s.
+**Measured** on 16 threads and mains power, converting without optical images:
+
+| | pixels | before D98 | with D98 to D100 | gain |
+|---|---|---|---|---|
+| timsTOF fleX TSF, cut | 20,000 | 1,420 pixels/s (14.1 s) | 4,300 pixels/s (4.7 s) | 3.0x |
+| timsTOF fleX TSF, cut | 75,000 | 1,710 pixels/s (44.0 s) | 7,060 pixels/s (10.6 s) | 4.1x |
+| timsTOF fleX TSF, whole | 918,855 | 1,210 pixels/s (761 s) | 6,500 to 7,700 pixels/s (141 to 119 s) | 5.4x to 6.4x |
+| MALDI imzML | 321,998 | 5,100 pixels/s (63.1 s) | 9,970 pixels/s (32.3 s) | 2.0x |
+| DESI imzML | 54,950 | 1,800 pixels/s (30.5 s) | 3,270 pixels/s (16.8 s) | 1.8x |
+
+The whole run was converted three times with the new code; the slowest came
+straight after the 13 minutes of the old one. A small file gains less, because
+starting up takes a fixed few seconds. The whole run holds 1.17 billion
+entries.
+
+Every store is byte-identical to the one before, but for the timestamp. So
+are those of a second TSF, a TSF with calibration model 2, a TDF, and two
+imzML exports in processed mode, one MALDI (SCiLS Lab) and one DESI.
+
+**Memory.** The process shows a peak of 19.8 GB on the whole run (17.2 GB
+before), nearly all of it pages of the scratch files, which the system takes
+back when it needs them. Limited to 6 GB in all, page cache included and no
+swap, the same run completes in 161 s (5,720 pixels/s).
 
 **Alternatives considered.** Processes instead of threads. Not taken: on
 Windows and macOS each one starts by importing the caller's script, which

@@ -24,7 +24,7 @@ Nothing here guesses: a file that departs from the above in any way that
 is checked raises :class:`UnsupportedTsf` on opening, and the caller reads
 it with Bruker's library instead. Model 2 is such a file. Model 1's
 equation is about 1 ppm off on it, which is small enough to go unnoticed
-and too much to store. D98 in ``docs/design-decisions.md`` has the
+and too much to store. D99 in ``docs/design-decisions.md`` has the
 measurements.
 """
 
@@ -67,6 +67,8 @@ _EXPECTED_METADATA = {
 }
 _HEADER_BYTES = 8
 _BYTES_PER_PEAK = 12
+#: Bytes after a line spectrum that are read along rather than skipped.
+_READ_THROUGH = 64 * 1024
 
 
 class UnsupportedTsf(Exception):
@@ -116,6 +118,7 @@ class TsfBlocks:
         self._curve = constants[:, 4:6]
         self._mass_offset = constants[:, 6]
         self._ends = self._block_ends()
+        self._stops = self._read_stops()
         self._try_one()
 
     def _block_ends(self) -> NDArray[np.int64]:
@@ -130,6 +133,21 @@ class TsfBlocks:
         ends = np.zeros_like(self._offsets)
         ends[filled] = following[np.searchsorted(starts, self._offsets[filled])]
         return ends
+
+    def _read_stops(self) -> NDArray[np.int64]:
+        """Where to stop reading a block: after its line spectrum at the latest.
+
+        The room up to the next block can hold a long profile spectrum, or
+        frames the database does not list. Up to :data:`_READ_THROUGH` of
+        it is read along, since that is quicker than skipping it.
+        """
+        # What zstd can make of so many bytes at worst (ZSTD_COMPRESSBOUND).
+        raw = self._num_peaks * _BYTES_PER_PEAK
+        longest = _HEADER_BYTES + raw + (raw >> 8) + 1024
+        length = self._ends - self._offsets
+        return self._offsets + np.where(
+            length <= longest + _READ_THROUGH, length, longest
+        )
 
     def _try_one(self) -> None:
         """Read the first filled spectrum, to see that the layout is as described."""
@@ -187,7 +205,7 @@ class TsfBlocks:
         for frame_id in frame_ids:
             row = self._row_of.get(int(frame_id))
             if row is not None:
-                size += int(self._ends[row] - self._offsets[row])
+                size += int(self._stops[row] - self._offsets[row])
             batch.append(int(frame_id))
             if size >= BATCH_BYTES or len(batch) >= BATCH_SPECTRA:
                 yield batch
@@ -201,13 +219,13 @@ class TsfBlocks:
         if None not in rows:
             try:
                 return list(self._read_rows(np.array(rows, dtype=np.int64)))
-            except DataError:
-                pass
+            except Exception as e:
+                logger.debug(f"Reading {len(rows)} spectra one by one after: {e}")
         results: List[Union[Spectrum, Exception]] = []
         for frame_id in frame_ids:
             try:
                 results.append(self.read(frame_id))
-            except DataError as e:
+            except Exception as e:  # any of them, or the frames after it are lost
                 results.append(e)
         return results
 
@@ -229,10 +247,8 @@ class TsfBlocks:
             part = rows[k : k + _CALIBRATED_AT_ONCE]
             here = slice(at[k], at[k + part.size])
             indices[here] = self._to_mz(indices[here], part, counts[k : k + part.size])
-        # Copies: a view would keep the whole task's arrays alive for as
-        # long as a caller holds one of its spectra.
         return [
-            (indices[a:b].copy(), intensities[a:b].copy())
+            (indices[a:b], intensities[a:b])
             for a, b in zip(at[:-1].tolist(), at[1:].tolist())
         ]
 
@@ -245,6 +261,7 @@ class TsfBlocks:
             np.any(line == 0)
             or np.any(_HEADER_BYTES + line > whole)
             or np.any(whole > self._ends[rows] - self._offsets[rows])
+            or np.any(_HEADER_BYTES + line > self._stops[rows] - self._offsets[rows])
         ):
             raise DataError("a block of analysis.tsf_bin states an impossible length")
         segments = np.stack((starts + _HEADER_BYTES, line), axis=1)
@@ -269,7 +286,7 @@ class TsfBlocks:
 
         Blocks that follow each other in the file are read in one go.
         """
-        begin, end = self._offsets[rows], self._ends[rows]
+        begin, end = self._offsets[rows], self._stops[rows]
         lengths = end - begin
         starts = np.concatenate(([0], np.cumsum(lengths)))
         data = np.empty(starts[-1], dtype=np.uint8)
@@ -347,7 +364,10 @@ def _frames(conn: sqlite3.Connection) -> NDArray[np.float64]:
     ).fetchall()
     if not rows:
         raise UnsupportedTsf("it has no frames")
-    return _numbers(rows, 6, "the Frames table")
+    frames = _numbers(rows, 6, "the Frames table")
+    if (frames[:, 1:3] < 0).any():
+        raise UnsupportedTsf("the Frames table holds a negative offset or count")
+    return frames
 
 
 def _analysis_constants(

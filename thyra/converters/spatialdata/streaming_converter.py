@@ -6,7 +6,7 @@ What this module owns (design decision D24): the table units, one per z
 plane or one for the volume (``_TableUnit``, ``_plan_tables``,
 ``_locate``); the two passes over the source (``_count_pass``,
 ``_scatter_pass``) and the per-spectrum step they share
-(``_process_spectrum``, or ``block_placing`` for many at a time, D99);
+(``_process_spectrum``, or ``block_placing`` for many at a time, D100);
 the refusal of a conversion nothing survived; the
 per-region averages; and the finalize step that turns each unit's memmaps
 into an AnnData, parses it through spatialdata's ``TableModel`` and gives
@@ -19,7 +19,7 @@ its shapes and its TIC image (``_finalize_table``, ``_table_obs``,
   entries each m/z column will hold and records which grid positions
   carry a spectrum. The rows it made are kept (``spill.RowSpill``) and
   fill the memory-mapped CSC arrays (``csc_assembly.CscAssembly``, shared
-  with the sibling tables), so the source is read once (D97).
+  with the sibling tables), so the source is read once (D98).
 - With sibling tables, or no disk to keep the rows on, there is a pass 2:
   it reads and resamples again -- the strategy is deterministic -- and
   scatters straight into the same arrays.
@@ -224,7 +224,12 @@ class _TableUnit:
         if self.spill is not None:
             self.spill.release()
         self.spill = None
-        self.statistics = None
+        # Once the rows are decided, the second read takes one entry per row.
+        self.statistics = (
+            None
+            if self.row_of_grid is None
+            else RowStatistics(self.n_rows, self.n_cols)
+        )
 
     def count(
         self,
@@ -444,7 +449,7 @@ def _disagreement(
 class StreamingSpatialDataConverter(BaseSpatialDataConverter):
     """Convert MSI data to SpatialData, each matrix built out of core.
 
-    Two passes, described first; since D97 the second one runs only with
+    Two passes, described first; since D98 the second one runs only with
     sibling tables, or without the disk to keep pass 1's rows on. The
     timings below are of the two-pass route.
 
@@ -893,7 +898,7 @@ class StreamingSpatialDataConverter(BaseSpatialDataConverter):
 
         Overrides the base's single pass. The source is read once: pass 1
         keeps its rows in column-ordered batches (``spill.RowSpill``) and
-        the arrays are filled from those (D97). It is read a second time
+        the arrays are filled from those (D98). It is read a second time
         when sibling tables are fed from the same passes, or when the drive
         has no room for the batches.
         """
@@ -904,6 +909,7 @@ class StreamingSpatialDataConverter(BaseSpatialDataConverter):
         self._keeping_rows = self._reads_once(passes)
         try:
             self._count_pass(state)
+            self._finish_writing_kept_rows(units)
             self._size_and_fill(state)
         finally:
             for unit in units:
@@ -928,13 +934,30 @@ class StreamingSpatialDataConverter(BaseSpatialDataConverter):
         spills = [unit.spill for unit in units if unit.spill is not None]
         needed = sum(spill.bytes_needed() for spill in spills)
         free = free_disk_bytes(self.siblings.store_path().parent)
-        if free is None or free > needed:
+        if free is not None and free <= needed:
+            self._stop_keeping_rows(units, "too little free disk")
+            return
+        try:
             for spill in spills:
                 spill.write_batch()
-            return
+        except OSError as e:
+            self._stop_keeping_rows(units, str(e))
+
+    def _finish_writing_kept_rows(self, units: List[_TableUnit]) -> None:
+        """Wait for the last batches, whose errors have not been seen yet."""
+        try:
+            for unit in units:
+                if unit.spill is not None:
+                    unit.spill.finish_writing()
+        except OSError as e:
+            self._stop_keeping_rows(units, str(e))
+
+    def _stop_keeping_rows(self, units: List[_TableUnit], why: str) -> None:
+        """Fall back to a second read, and give the disk the rows took back."""
         logger.info(
-            "Too little free disk to keep the spectra after the first read; "
-            "the source will be read a second time"
+            "The spectra cannot be kept after the first read (%s); the source "
+            "will be read a second time",
+            why,
         )
         self._keeping_rows = False
         for unit in units:
@@ -977,7 +1000,14 @@ class StreamingSpatialDataConverter(BaseSpatialDataConverter):
                 len(units),
                 len(set((self._region_map or {}).values())),
             )
-        self.siblings.refuse_a_full_disk((unit.assembly for unit in units), passes)
+        try:
+            self.siblings.refuse_a_full_disk((u.assembly for u in units), passes)
+        except ConversionRefused:
+            if not self._keeping_rows:
+                raise
+            # The kept rows take room the matrix could have.
+            self._stop_keeping_rows(units, "too little free disk")
+            self.siblings.refuse_a_full_disk((u.assembly for u in units), passes)
         self._finish_region_averages(state)
 
         for unit in units:

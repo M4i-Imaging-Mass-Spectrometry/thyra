@@ -102,6 +102,9 @@ _WHOLE_M = " AND ".join(
 # never get cleared (process lifetime is short enough).
 _NO_CALIBRATION_WARNED: set = set()
 
+#: Frames whose raster position is fetched by one query.
+_POSITIONS_AT_ONCE = 1024
+
 # The unit of 1/K0 as PSI-MS names it; the same strings the Bruker
 # metadata extractor reports, so the store and the schema block agree.
 _ONE_OVER_K0_UNIT_ACCESSION = "MS:1002814"
@@ -296,6 +299,28 @@ def _frame_position_row(cursor: Any, frame_id: int) -> Optional[Tuple[Any, ...]]
         return None if row is None else (row[0], row[1], 0)
     found: Optional[Tuple[Any, ...]] = cursor.fetchone()
     return found
+
+
+def _frame_position_rows(
+    cursor: Any, first: int, stop: int
+) -> Dict[int, Tuple[Any, ...]]:
+    """:func:`_frame_position_row` for the frames ``first`` to ``stop - 1``."""
+    where = "FROM MaldiFrameInfo WHERE Frame >= ? AND Frame < ? ORDER BY rowid"
+    try:
+        cursor.execute(
+            f"SELECT Frame, XIndexPos, YIndexPos, RegionNumber {where}",  # nosec B608
+            (first, stop),
+        )
+    except sqlite3.OperationalError:
+        cursor.execute(
+            f"SELECT Frame, XIndexPos, YIndexPos, 0 {where}",  # nosec B608
+            (first, stop),
+        )
+    rows: Dict[int, Tuple[Any, ...]] = {}
+    for frame, *position in cursor.fetchall():
+        # The first row of a frame, as a query for that frame alone gives.
+        rows.setdefault(frame, tuple(position))
+    return rows
 
 
 def _optional_float(value: Any) -> Optional[float]:
@@ -850,6 +875,9 @@ class BrukerReader(BrukerBaseMSIReader):
 
     selects_regions = True
 
+    #: The last run of positions fetched: first frame, end, rows by frame.
+    _position_run: Tuple[int, int, Dict[int, Tuple[Any, ...]]] = (0, 0, {})
+
     def __init__(
         self,
         data_path: Path,
@@ -946,7 +974,7 @@ class BrukerReader(BrukerBaseMSIReader):
         # Initialize SDK + connections.  In metadata-only mode we
         # skip the SDK (no DLL load, no open_file) since all metadata
         # reads come from the sqlite database.  A TSF that Thyra can read
-        # by itself needs no SDK either (D98).
+        # by itself needs no SDK either (D99).
         self.dll_manager = None
         self.sdk = None
         self.handle = None
@@ -2186,12 +2214,21 @@ class BrukerReader(BrukerBaseMSIReader):
         stream = tsf.stream(self._frame_ids_to_read()[0])
 
         def read(frame_id: int) -> Tuple[NDArray, NDArray]:
-            for streamed_id, spectrum in stream:
-                if streamed_id == frame_id:
-                    if isinstance(spectrum, Exception):
-                        raise spectrum
-                    return cast(Tuple[NDArray, NDArray], spectrum)
-            raise DataError(f"Frame {frame_id} was not read ahead")
+            try:
+                for streamed_id, found in stream:
+                    if streamed_id == frame_id:
+                        break
+                else:
+                    found = None
+            except Exception as e:
+                logger.warning(f"Reading ahead stopped ({e}); reading on without it")
+                found = None
+            if isinstance(found, Exception):
+                raise found
+            if found is None:
+                # The stream is over, but the frames after it are not lost.
+                return self._read_frame_spectrum(frame_id)
+            return cast(Tuple[NDArray, NDArray], found)
 
         return read
 
@@ -3248,7 +3285,7 @@ class BrukerReader(BrukerBaseMSIReader):
 
             # Check if this is MALDI data
             try:
-                result = _frame_position_row(cursor, frame_id)
+                result = self._frame_position(cursor, frame_id)
                 if result:
                     # A position or region number that is text, NULL or
                     # not a whole number places the frame nowhere: it is
@@ -3277,6 +3314,21 @@ class BrukerReader(BrukerBaseMSIReader):
         except Exception as e:
             logger.warning(f"Error getting coordinates for frame {frame_id}: {e}")
             return None
+
+    def _frame_position(
+        self, cursor: sqlite3.Cursor, frame_id: int
+    ) -> Optional[Tuple[Any, ...]]:
+        """:func:`_frame_position_row`, fetched for a run of frames at a time.
+
+        The frame loop asks in rising order, and one query for the next
+        thousand frames costs little more than one for a single frame.
+        """
+        first, stop, rows = self._position_run
+        if not first <= frame_id < stop:
+            first, stop = frame_id, frame_id + _POSITIONS_AT_ONCE
+            rows = _frame_position_rows(cursor, first, stop)
+            self._position_run = (first, stop, rows)
+        return rows.get(frame_id)
 
     def get_frame_id_by_coordinates(self, x: int, y: int, z: int = 0) -> Optional[int]:
         """Get frame ID for given coordinates.

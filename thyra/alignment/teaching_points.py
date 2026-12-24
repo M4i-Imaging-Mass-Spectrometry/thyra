@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
+from numpy.typing import NDArray
 
 from .affine import AffineTransform
 
@@ -1042,6 +1043,34 @@ class AreaAlignmentResult:
             ]
         )
         return [(float(x), float(y)) for x, y, _ in corners @ matrix.T]
+
+    def cells_corners(
+        self, norm_x: NDArray[np.int_], norm_y: NDArray[np.int_]
+    ) -> Tuple[NDArray[np.int64], NDArray[np.float64]]:
+        """:meth:`cell_corners` for many pixels at once.
+
+        Returns:
+            Which of the pixels were measured, and their corners as
+            ``(measured, 4, 2)``. Both empty when there is no matrix.
+        """
+        matrix = self.cell_to_image
+        if matrix is None:
+            return np.empty(0, dtype=np.int64), np.empty((0, 4, 2))
+        spots = zip(
+            (norm_x + self.first_raster_x).tolist(),
+            (norm_y + self.first_raster_y).tolist(),
+        )
+        known = np.fromiter(
+            (spot in self.pos_to_region for spot in spots),
+            dtype=bool,
+            count=len(norm_x),
+        )
+        measured = np.flatnonzero(known)
+        corners = np.ones((measured.size, 4, 3))
+        steps = np.array([[0, 0], [1, 0], [1, 1], [0, 1]])
+        corners[:, :, 0] = norm_x[measured, None] + steps[:, 0]
+        corners[:, :, 1] = norm_y[measured, None] + steps[:, 1]
+        return measured, (corners @ matrix.T)[:, :, :2]
 
     def get_half_pixel_size(
         self, norm_x: int, norm_y: int

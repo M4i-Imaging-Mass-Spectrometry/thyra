@@ -1,4 +1,4 @@
-"""Spectra placed a block at a time are the ones placed one by one (D99)."""
+"""Spectra placed a block at a time are the ones placed one by one (D100)."""
 
 from unittest.mock import patch
 

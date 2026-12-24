@@ -1,7 +1,7 @@
 """What the second pass is allowed to hand the assembly.
 
 A conversion that feeds sibling tables, or has no disk to keep its rows on,
-reads the source twice (D97): pass 1 counts the entries each m/z column will
+reads the source twice (D98): pass 1 counts the entries each m/z column will
 hold and records each position's TIC, pass 2 scatters the values. Two things
 were taken on trust.
 

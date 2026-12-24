@@ -1,4 +1,4 @@
-"""TSF line spectra read without Bruker's library (D98)."""
+"""TSF line spectra read without Bruker's library (D99)."""
 
 import sqlite3
 from contextlib import closing
@@ -158,3 +158,55 @@ def test_without_a_library_the_error_says_why_one_is_needed(tmp_path, spectra):
     with patch(module, side_effect=SDKError("not supported on macOS")):
         with pytest.raises(SDKError, match="macOS.*calibration is model 2"):
             BrukerReader(folder)
+
+
+@pytest.mark.parametrize("at_once", [1, 5, 1024])
+def test_positions_fetched_in_runs_are_each_frames_own(tmp_path, spectra, at_once):
+    folder = write_tsf(tmp_path / "a.d", spectra)
+    with closing(sqlite3.connect(folder / "analysis.tsf")) as conn:
+        conn.execute("DELETE FROM MaldiFrameInfo WHERE Frame IN (3, 4)")
+        conn.execute("UPDATE MaldiFrameInfo SET XIndexPos = 'x' WHERE Frame = 8")
+        conn.commit()
+    module = "thyra.readers.bruker.timstof.timstof_reader._POSITIONS_AT_ONCE"
+    with patch(module, at_once), _refuse_the_library(), BrukerReader(folder) as reader:
+        placed = dict(reader._iter_frames())
+    ids = [i for i in range(1, 13) if i not in (3, 4, 8)]
+    assert placed == {i: ((i - 1) % 4, (i - 1) // 4, 0) for i in ids}
+
+
+def test_a_frame_with_an_absurd_count_costs_only_itself(tmp_path, spectra):
+    """It asks for more memory than there is, which is no DataError."""
+    folder = write_tsf(tmp_path / "a.d", spectra)
+    with closing(sqlite3.connect(folder / "analysis.tsf")) as conn:
+        conn.execute("UPDATE Frames SET NumPeaks = ? WHERE Id = 7", (2**45,))
+        conn.commit()
+    with _refuse_the_library(), BrukerReader(folder) as reader:
+        read = {
+            order: (mzs, values)
+            for _, order, mzs, values in reader.iter_spectra_with_acquisition_order()
+        }
+    assert sorted(read) == [1, 2, 3, 4, 6, 8, 9, 10, 11, 12]
+    for frame, found in read.items():
+        _same(found, spectra[frame - 1])
+
+
+def test_reading_goes_on_when_the_read_ahead_stops(tmp_path, spectra):
+    def broken(self, ids, threads=1):
+        yield 1, self.read(1)
+        raise RuntimeError("no more threads")
+
+    folder = write_tsf(tmp_path / "a.d", spectra)
+    with patch.object(TsfBlocks, "stream", broken):
+        with _refuse_the_library(), BrukerReader(folder) as reader:
+            assert len(list(reader.iter_spectra())) == 11
+
+
+def test_unlisted_data_after_a_spectrum_is_not_read(tmp_path, spectra):
+    folder = write_tsf(tmp_path / "a.d", spectra)
+    with open(folder / "analysis.tsf_bin", "r+b") as file:
+        file.truncate(2**33)
+    blocks = TsfBlocks(folder, None)
+    data, _ = blocks._raw(np.array([11]))
+    assert data.size < 10_000
+    _same(blocks.read(12), spectra[11])
+    _same(dict(blocks.stream([11, 12]))[12], spectra[11])

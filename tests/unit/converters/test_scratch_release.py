@@ -207,7 +207,7 @@ class TestAnInterrupt:
         assert closed == [True]
 
     def test_an_interrupt_during_the_one_read_is_the_same(self, tmp_path, monkeypatch):
-        """The rows kept so far are on disk by then, and go too (D97)."""
+        """The rows kept so far are on disk by then, and go too (D98)."""
         monkeypatch.setattr(streaming_converter, "BATCH_ENTRIES", 1)
         seen = []
 

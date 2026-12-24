@@ -171,7 +171,7 @@ class TestSpatialDataConverter:
         """Pass 1 met plane 0 only; pass 2 finding plane 1 is a disagreement."""
         from thyra.errors import ConversionRefused
 
-        # The route with a second read (D97).
+        # The route with a second read (D98).
         monkeypatch.setattr(
             SpatialDataConverter, "_reads_once", staticmethod(lambda passes: False)
         )

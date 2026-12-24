@@ -9,7 +9,7 @@ Only the ordinary spectrum is placed here. One with a peak outside the
 range, an unusable intensity or m/z values that do not rise comes out
 unplaced, and the converter takes it through its own per-spectrum step,
 which is the one that counts and reports such things. The results are the
-same either way, bit for bit (D99).
+same either way, bit for bit (D100).
 """
 
 import os
