@@ -1,12 +1,13 @@
 # thyra/converters/spatialdata/streaming_converter.py
 
-"""The two-pass loop of the SpatialData converter: every table built out of core.
+"""The main loop of the SpatialData converter: every table built out of core.
 
 What this module owns (design decision D24): the table units, one per z
 plane or one for the volume (``_TableUnit``, ``_plan_tables``,
 ``_locate``); the two passes over the source (``_count_pass``,
 ``_scatter_pass``) and the per-spectrum step they share
-(``_process_spectrum``); the refusal of a conversion nothing survived; the
+(``_process_spectrum``, or ``block_placing`` for many at a time, D99);
+the refusal of a conversion nothing survived; the
 per-region averages; and the finalize step that turns each unit's memmaps
 into an AnnData, parses it through spatialdata's ``TableModel`` and gives
 it its ``obs``, its per-spectrum statistics (``tic``, ``sum_sq``, ``nnz``,
@@ -16,9 +17,12 @@ its shapes and its TIC image (``_finalize_table``, ``_table_obs``,
 
 - Pass 1 resamples every spectrum onto the common mass axis, counts the
   entries each m/z column will hold and records which grid positions
-  carry a spectrum; pass 2 resamples again -- the strategy is
-  deterministic -- and scatters straight into memory-mapped CSC arrays
-  (``csc_assembly.CscAssembly``, shared with the sibling tables).
+  carry a spectrum. The rows it made are kept (``spill.RowSpill``) and
+  fill the memory-mapped CSC arrays (``csc_assembly.CscAssembly``, shared
+  with the sibling tables), so the source is read once (D97).
+- With sibling tables, or no disk to keep the rows on, there is a pass 2:
+  it reads and resamples again -- the strategy is deterministic -- and
+  scatters straight into the same arrays.
 - Each table is an AnnData over those memmaps and is written by
   spatialdata's own writer, so the matrix is never a scipy object in RAM
   and the on-disk layout is anndata's.
@@ -63,6 +67,7 @@ from ...metadata.schema import (
 )
 from .acquisition_frame import element_transformations
 from .base_spatialdata_converter import BaseSpatialDataConverter
+from .block_placing import place_in_blocks
 from .csc_assembly import CscAssembly, free_disk_bytes, index_dtype
 from .spectrum_statistics import RowStatistics, statistics_block
 from .spill import BATCH_ENTRIES, RowSpill
@@ -437,7 +442,11 @@ def _disagreement(
 
 
 class StreamingSpatialDataConverter(BaseSpatialDataConverter):
-    """Convert MSI data to SpatialData in two passes over the source.
+    """Convert MSI data to SpatialData, each matrix built out of core.
+
+    Two passes, described first; since D97 the second one runs only with
+    sibling tables, or without the disk to keep pass 1's rows on. The
+    timings below are of the two-pass route.
 
     **Pass 1** resamples every spectrum onto the common mass axis, counts
     the entries each m/z column will hold and notes which grid positions
@@ -853,6 +862,32 @@ class StreamingSpatialDataConverter(BaseSpatialDataConverter):
             order = frame.acquisition_order if ordered else None
             yield frame.coords, order, spectrum[0], spectrum[1], frame
 
+    def _iter_placed_spectra(self, passes: Any, phase: str) -> Generator[
+        Tuple[Tuple[int, int, int], Optional[int], int, Any, Any, Any],
+        None,
+        None,
+    ]:
+        """The spectra of one pass, on the mass axis.
+
+        Yields ``(coords, order, n_peaks, mz_indices, values, frame)``, with
+        ``n_peaks`` the spectrum's size as read. Several threads do the
+        placing (``block_placing``), except when sibling tables are fed: a
+        frame record is only valid until the next one is read.
+        """
+        read = self._iter_pass_spectra(passes, phase)
+        if passes is not None or not self._resampling_config:
+            for coords, order, mzs, intensities, frame in read:
+                bins, values = self._process_spectrum(mzs, intensities)
+                yield coords, order, int(np.size(mzs)), bins, values, frame
+            return
+        for (coords, order), mzs, intensities, placed in place_in_blocks(
+            self._resampler,
+            ((item[:2], item[2], item[3]) for item in read),
+        ):
+            if placed is None:
+                placed = self._process_spectrum(mzs, intensities)
+            yield coords, order, int(np.size(mzs)), placed[0], placed[1], None
+
     def _process_spectra(self, state: ConversionState) -> None:
         """Count, size the arrays, fill them.
 
@@ -1190,12 +1225,16 @@ class StreamingSpatialDataConverter(BaseSpatialDataConverter):
             desc="Pre-scan" if passes is None else "Pre-scan + sibling tables",
             unit="spectrum",
         ) as pbar:
-            for coords, order, mzs, intensities, frame in self._iter_pass_spectra(
-                passes, "count"
-            ):
+            for (
+                coords,
+                order,
+                n_peaks,
+                mz_indices,
+                values,
+                frame,
+            ) in self._iter_placed_spectra(passes, "count"):
                 x, y, z = coords
-                n_input_peaks += int(np.size(mzs))
-                mz_indices, values = self._process_spectrum(mzs, intensities)
+                n_input_peaks += n_peaks
                 nnz = int(mz_indices.size)
                 unit, grid = self._locate(units, x, y, z, create=nnz > 0)
                 if nnz == 0:
@@ -1315,11 +1354,10 @@ class StreamingSpatialDataConverter(BaseSpatialDataConverter):
             desc="Scatter to CSC" if passes is None else "Scatter to CSC + siblings",
             unit="spectrum",
         ) as pbar:
-            for coords, _, mzs, intensities, frame in self._iter_pass_spectra(
+            for coords, _, _, mz_indices, values, frame in self._iter_placed_spectra(
                 passes, "scatter"
             ):
                 x, y, z = coords
-                mz_indices, values = self._process_spectrum(mzs, intensities)
                 unit, grid = self._locate(units, x, y, z)
 
                 # Table row for this grid position -- not the grid index
