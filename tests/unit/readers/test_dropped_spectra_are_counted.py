@@ -94,8 +94,8 @@ class TestTheFrameLoopUsesIt:
             _warn_if_positions_mix_ms_levels=lambda: None,
             _get_maldi_frame_ids=lambda: [1, 2, 3, 4, 5],
             _get_coordinate_offsets=lambda: None,
-            _get_frame_coordinates_cached=lambda frame_id, offsets: coords_for(
-                frame_id
+            _iter_frame_coordinates=lambda frame_ids, offsets: (
+                (frame_id, coords_for(frame_id)) for frame_id in frame_ids
             ),
         )
         return lambda: BrukerReader._iter_frames(stub)

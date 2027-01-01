@@ -522,6 +522,50 @@ def test_the_only_fitting_node_is_found_far_from_the_guess() -> None:
     assert fit.nodes_tied == 1
 
 
+# --- Edge spots ------------------------------------------------------------
+
+
+def _edge_by_definition(spots: np.ndarray) -> List[Tuple[int, int]]:
+    """The spots with a missing neighbour, one spot at a time."""
+    measured = {(int(x), int(y)) for x, y in spots}
+    steps = ((1, 0), (-1, 0), (0, 1), (0, -1))
+    return sorted(
+        (x, y)
+        for x, y in measured
+        if any((x + dx, y + dy) not in measured for dx, dy in steps)
+    )
+
+
+def _spot_shapes() -> Dict[str, np.ndarray]:
+    rng = np.random.default_rng(0)
+    grid = np.array([(x, y) for x in range(7) for y in range(5)])
+    return {
+        "one spot": np.array([[4, 9]]),
+        "one row": np.array([(x, 3) for x in range(6)]),
+        "one column": np.array([(3, y) for y in range(6)]),
+        # The top of one column and the foot of the next are neighbours only
+        # to a key that lets columns run into each other.
+        "full rectangle": grid,
+        "rectangle with a hole": grid[(grid != (3, 2)).any(axis=1)],
+        "offset, below zero": grid - (400, 90),
+        "measured twice": np.concatenate([grid, grid[::3]]),
+        "scattered": rng.integers(-20, 20, size=(900, 2)),
+        "far apart": np.array([[0, 0], [2_000_000, 1_500_000], [2_000_000, 1_500_001]]),
+    }
+
+
+@pytest.mark.parametrize("shape", _spot_shapes())
+def test_edge_spots_are_the_ones_with_a_missing_neighbour(shape: str) -> None:
+    """The array form gives what looking at each spot in turn gives."""
+    spots = _spot_shapes()[shape].astype(np.int64)
+    shuffled = np.random.default_rng(1).permutation(spots)
+
+    unique, edge = teaching_points._unique_and_edge_spots(shuffled)
+
+    np.testing.assert_array_equal(unique, np.unique(spots, axis=0))
+    assert [(int(x), int(y)) for x, y in edge] == _edge_by_definition(spots)
+
+
 # --- Two public runs: flexImaging's own spot list is the answer -------------
 
 
