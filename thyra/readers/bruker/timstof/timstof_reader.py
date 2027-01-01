@@ -14,7 +14,19 @@ import sqlite3
 import uuid
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Callable, Dict, Generator, List, Optional, Tuple, Union, cast
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Generator,
+    Iterator,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+    cast,
+)
 
 import numpy as np
 from numpy.typing import NDArray
@@ -284,6 +296,44 @@ def _frame_position_row(cursor: Any, frame_id: int) -> Optional[Tuple[Any, ...]]
         return None if row is None else (row[0], row[1], 0)
     found: Optional[Tuple[Any, ...]] = cursor.fetchone()
     return found
+
+
+def _next_position_row(
+    rows: Iterator[Tuple[Any, ...]],
+) -> Optional[Tuple[Any, ...]]:
+    """The next row of an open position query, ``None`` when there is none.
+
+    A query that fails part-way ends there: the caller then looks the
+    remaining frames up one by one, so none is lost here.
+    """
+    try:
+        return next(rows, None)
+    except sqlite3.Error as e:
+        logger.debug(f"Looking the remaining positions up frame by frame: {e}")
+        return None
+
+
+def _normalised_position(
+    row: Tuple[Any, ...], offsets: Optional[Tuple[int, int, int]]
+) -> Optional[Tuple[int, int, int]]:
+    """The 0-based ``(x, y, z)`` of one ``(x, y, region)`` row, or ``None``.
+
+    A position or region number that is text, NULL or not a whole number
+    places the frame nowhere: it is skipped and counted with the other
+    frames without coordinates, where ``int()`` used to cut 100.9999999
+    onto pixel 100 (#527). The same rule as ``_WHOLE``, so the region map
+    holds exactly these frames.
+    """
+    x, y, region = row
+    # What sqlite hands back as an int is whole already. Only other types
+    # need the check, which is most of the cost of a large run's lookup.
+    if not (type(x) is int and type(y) is int and type(region) is int):
+        x, y = whole_number(x), whole_number(y)
+        if x is None or y is None or whole_number(region) is None:
+            return None
+    if offsets:
+        return (x - offsets[0], y - offsets[1], 0)
+    return (x, y, 0)
 
 
 def _optional_float(value: Any) -> Optional[float]:
@@ -2315,8 +2365,9 @@ class BrukerReader(BrukerBaseMSIReader):
 
         coordinate_offsets = self._get_coordinate_offsets()
         tally = DropTally(logger, "frames with no usable coordinates")
-        for frame_id in frame_ids:
-            coords = self._get_frame_coordinates_cached(frame_id, coordinate_offsets)
+        for frame_id, coords in self._iter_frame_coordinates(
+            frame_ids, coordinate_offsets
+        ):
             if coords is None:
                 tally.drop(
                     f"frame {frame_id}, whose position is missing or not a "
@@ -3471,6 +3522,54 @@ class BrukerReader(BrukerBaseMSIReader):
 
         return self._coordinate_offsets
 
+    def _position_rows(self, first: int, last: int) -> Iterator[Tuple[Any, ...]]:
+        """``(Frame, XIndexPos, YIndexPos, RegionNumber)`` in frame order.
+
+        Rows are read as they are consumed. None when the database cannot
+        answer the query; the caller then looks each frame up.
+        """
+        try:
+            rows: Iterator[Tuple[Any, ...]] = self._database().execute(
+                "SELECT Frame, XIndexPos, YIndexPos, RegionNumber "
+                "FROM MaldiFrameInfo WHERE Frame BETWEEN ? AND ? ORDER BY Frame",
+                (first, last),
+            )
+        except (sqlite3.Error, DataError) as e:
+            logger.debug(f"Looking positions up frame by frame: {e}")
+            return iter(())
+        return rows
+
+    def _iter_frame_coordinates(
+        self,
+        frame_ids: Sequence[int],
+        coordinate_offsets: Optional[Tuple[int, int, int]],
+    ) -> Generator[Tuple[int, Optional[Tuple[int, int, int]]], None, None]:
+        """Each frame with what :meth:`_get_frame_coordinates_cached` gives it.
+
+        One query, read alongside ``frame_ids``, answers for every frame. A
+        frame it does not answer (no ``MaldiFrameInfo``, no ``RegionNumber``
+        column, no row) is looked up on its own, so that method alone
+        decides those cases.
+
+        Args:
+            frame_ids: Frame ids in ascending order.
+            coordinate_offsets: Optional coordinate offsets for normalization
+        """
+        if not frame_ids:
+            return
+        rows = self._position_rows(frame_ids[0], frame_ids[-1])
+        row = _next_position_row(rows)
+        for frame_id in frame_ids:
+            # Rows of frames not asked for, such as another region's.
+            while row is not None and row[0] < frame_id:
+                row = _next_position_row(rows)
+            if row is not None and row[0] == frame_id:
+                yield frame_id, _normalised_position(row[1:], coordinate_offsets)
+            else:
+                yield frame_id, self._get_frame_coordinates_cached(
+                    frame_id, coordinate_offsets
+                )
+
     def _get_frame_coordinates_cached(
         self,
         frame_id: int,
@@ -3495,22 +3594,7 @@ class BrukerReader(BrukerBaseMSIReader):
             try:
                 result = _frame_position_row(cursor, frame_id)
                 if result:
-                    # A position or region number that is text, NULL or
-                    # not a whole number places the frame nowhere: it is
-                    # skipped and counted with the other frames without
-                    # coordinates, where int() used to cut 100.9999999
-                    # onto pixel 100 (#527). The same rule as _WHOLE, so
-                    # the region map holds exactly these frames.
-                    x, y = whole_number(result[0]), whole_number(result[1])
-                    if x is None or y is None or whole_number(result[2]) is None:
-                        return None
-                    # Apply coordinate offsets if provided (Bruker-specific
-                    # normalization)
-                    if coordinate_offsets:
-                        offset_x, offset_y, offset_z = coordinate_offsets
-                        return (x - offset_x, y - offset_y, 0)
-                    else:
-                        return (x, y, 0)
+                    return _normalised_position(result, coordinate_offsets)
             except sqlite3.OperationalError:
                 # No MALDI table, use generated coordinates
                 pass
@@ -3857,6 +3941,9 @@ class BrukerReader(BrukerBaseMSIReader):
         """Query MaldiFrameInfo for raster positions with SpotName fallback."""
         positions: List[Dict[str, Any]] = []
         spot_region_re = re.compile(r"^R(\d+)")
+        # What precedes the X of a spot name is the same for a whole region,
+        # so its region number is read once.
+        spot_regions: Dict[str, Optional[int]] = {}
 
         try:
             cursor = self._database().cursor()
@@ -3876,9 +3963,13 @@ class BrukerReader(BrukerBaseMSIReader):
             for row in cursor.fetchall():
                 x, y, region = row[0], row[1], row[2]
                 if use_spotname and row[3]:
-                    m = spot_region_re.match(str(row[3]))
-                    if m and int(m.group(1)) != int(region):
-                        region = int(m.group(1))
+                    prefix = str(row[3]).partition("X")[0]
+                    if prefix not in spot_regions:
+                        m = spot_region_re.match(prefix)
+                        spot_regions[prefix] = int(m.group(1)) if m else None
+                    spot_region = spot_regions[prefix]
+                    if spot_region is not None:
+                        region = spot_region
                 positions.append(
                     {"region": int(region), "raster_x": int(x), "raster_y": int(y)}
                 )
