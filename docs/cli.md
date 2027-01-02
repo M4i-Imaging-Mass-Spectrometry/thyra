@@ -323,8 +323,18 @@ default), so there is no separate flag for that quantity.
     store is built: 12 bytes per stored value, 16 for a matrix of more than
     two billion values. After the pre-scan their size is known exactly. A
     conversion whose files need more than the drive's free space is refused,
-    with both sizes printed. Past half of it a `WARNING` says the store,
-    which is written to the same drive, may not fit.
+    with both sizes printed. When the source is read once, it is refused during
+    the read, as soon as the values read so far no longer fit, and a `WARNING`
+    before the read says when the peaks the source states may not fit. Past
+    half of it a `WARNING` says the store, which is written to the same drive,
+    may not fit.
+
+    A source of more than 16 million stored values also keeps its spectra in a
+    file there until the matrix is laid out, so at its peak a conversion takes
+    about twice the size of the matrix. That file is never a reason to refuse:
+    without room for it, the source is read a second time instead. Both are in
+    folders named `.thyra_entries_*` and `.thyra_summed_*`, which a killed
+    process leaves behind and which are safe to delete.
 
 !!! info "Choosing a mass axis type"
     The axis type determines how bin widths scale with m/z:
@@ -363,11 +373,12 @@ thyra input.imzML output.zarr \
 No options: every conversion streams, and every table is CSC.
 
 !!! info "Every conversion streams"
-    There is no streaming mode to switch on: every conversion makes two passes
-    over the source -- one to count, one to scatter straight into memory-mapped
-    CSC arrays -- and writes each table from those arrays, so the matrix is
-    never held in RAM whatever the dataset's size. On a small file the second
-    pass costs about a third of the run;
+    There is no streaming mode to switch on: every conversion reads the source,
+    lays the matrix out in memory-mapped CSC arrays and writes each table from
+    those, so the matrix is never held in RAM whatever the dataset's size. The
+    source is read once. It is read twice when the same read also feeds a
+    mobility or MS/MS table or heatmap (Bruker TDF), and when the drive or the
+    memory has no room to keep the spectra in between.
     [Design Decisions](design-decisions.md#d11-one-converter) explains why
     there is one converter.
 

@@ -20,12 +20,17 @@ class now bins. The behaviour of a conversion is unchanged; only the
 spelling of where it lives has moved.
 """
 
-from typing import Any, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 import numpy as np
 from numpy.typing import NDArray
 
-from ..binning import SharedAxisNNCache, nn_accumulate, nn_map_to_bins
+from ..binning import (
+    SharedAxisNNCache,
+    nn_accumulate,
+    nn_accumulate_block,
+    nn_map_to_bins,
+)
 from ..types import AxisLinearisation
 from .base import ResamplingStrategy
 
@@ -126,6 +131,37 @@ class NearestNeighborStrategy(ResamplingStrategy):
                 return np.array([], dtype=np.int_), np.array([], dtype=np.float64)
 
         return nn_accumulate(self.map_to_bins(mzs), intensities)
+
+    @property
+    def takes_blocks(self) -> bool:
+        """Once the source is known not to share one m/z array."""
+        return self._shared_cache is False
+
+    def resample_block(
+        self,
+        mzs: NDArray[np.float64],
+        intensities: NDArray[np.float64],
+        ends: NDArray[np.int64],
+    ) -> List[Optional[Tuple[NDArray[np.int_], NDArray[np.float64]]]]:
+        """:meth:`resample` for several spectra joined end to end.
+
+        A spectrum is left to :meth:`resample` when anything in it would be
+        dropped (a peak outside the range, an intensity that is not a
+        measurement) or its m/z values are not ascending. So the rules for
+        those, and their warnings, stay in one place.
+        """
+        lo_mz, hi_mz = self.kept_range
+        # False for a NaN as well, in either array.
+        plain = (
+            (mzs >= lo_mz)
+            & (mzs <= hi_mz)
+            & (intensities >= 0)
+            & (intensities < np.inf)
+        )
+        if not plain.all():
+            # Any value on the axis will do: these spectra are not placed here.
+            mzs = np.where(plain, mzs, self.axis[0])
+        return nn_accumulate_block(self.map_to_bins(mzs), intensities, ends, plain)
 
     def _build_shared_cache(
         self, mzs: NDArray[np.float64]

@@ -185,6 +185,8 @@ class TestSpatialDataConverter:
             handle_3d=False,
             dataset_id="test_dataset",
         )
+        # As when there is no room to keep the spectra of the first read.
+        converter._set_entries_aside = lambda units: None
         try:
             with pytest.raises(ConversionRefused, match="passes over the source"):
                 _run_passes(converter)

@@ -511,6 +511,30 @@ class CscAssembly:
         self._data[destinations] = values
         self._write_pos[columns] += 1
 
+    @property
+    def index_dtype(self) -> Any:
+        """The dtype of the row indices, decided by :meth:`allocate`."""
+        return self._index_dtype
+
+    def write_range(
+        self, start: int, rows: NDArray[Any], values: NDArray[np.float64]
+    ) -> None:
+        """Write finished entries from position ``start`` on, instead of scattering.
+
+        For a caller that has whole columns in hand
+        (:class:`~.entry_log.EntryLog`); :meth:`mark_filled` ends it.
+        """
+        if self._indices is None or self._data is None:
+            raise RuntimeError("write_range() needs allocate() first")
+        self._indices[start : start + rows.size] = rows
+        self._data[start : start + values.size] = values
+
+    def mark_filled(self) -> None:
+        """Every slot was written by :meth:`write_range`."""
+        if self.indptr is None:
+            raise RuntimeError("mark_filled() needs allocate() first")
+        self._write_pos = np.array(self.indptr[1:], dtype=np.int64)
+
     def matrix(self) -> sparse.csc_matrix:
         """The finished, canonical matrix over the memmaps, without copying them.
 

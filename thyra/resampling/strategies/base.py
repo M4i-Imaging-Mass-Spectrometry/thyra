@@ -20,7 +20,7 @@ callers that want the array anyway, so no strategy has to build one.
 
 import logging
 from abc import ABC, abstractmethod
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 from numpy.typing import NDArray
@@ -82,6 +82,30 @@ class ResamplingStrategy(ABC):
             exactly zero are not returned -- the store carries no
             explicit zeros -- and neither array is of the axis's length.
         """
+
+    @property
+    def takes_blocks(self) -> bool:
+        """Whether :meth:`resample_block` is worth calling for this source."""
+        return False
+
+    def resample_block(
+        self,
+        mzs: NDArray[np.float64],
+        intensities: NDArray[np.float64],
+        ends: NDArray[np.int64],
+    ) -> List[Optional[Tuple[NDArray[np.int_], NDArray[np.float64]]]]:
+        """Place several spectra, joined end to end, onto the axis.
+
+        Args:
+            mzs: The m/z values of all of them.
+            intensities: Their intensities, parallel to ``mzs``.
+            ends: Where each spectrum ends. None of them is empty.
+
+        Returns:
+            For each spectrum what :meth:`resample` returns for it, or
+            ``None`` for one that has to go through :meth:`resample`.
+        """
+        return [None] * int(ends.size)
 
     def to_dense(
         self, indices: NDArray[np.int_], values: NDArray[np.float64]

@@ -114,10 +114,9 @@ store holds.
 
 ### Large datasets
 
-Nothing to switch on: every conversion makes two passes over the source and
-writes each table from memory-mapped arrays, so the matrix is never held in
-RAM. The `streaming` keyword older code passes is accepted and selects
-nothing.
+Nothing to switch on: every conversion writes each table from memory-mapped
+arrays, so the matrix is never held in RAM. The `streaming` keyword older code
+passes is accepted and selects nothing.
 
 ### Arguments it does not know
 

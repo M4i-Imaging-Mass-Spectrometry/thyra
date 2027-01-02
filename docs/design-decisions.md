@@ -8442,3 +8442,148 @@ a value.
 - "Let the library correct the runs without a reference." See the third run.
 - "Record it for imzML too." Not done: whether an export states its
   correction was not checked.
+
+---
+
+## D98. The source is read once when only the summed table is built
+
+**Status:** Implemented (2027-01-02). Amends D11: one converter still, but its
+second pass is now the exception.
+
+**Decision.** The first read keeps its entries instead of only counting them
+(`entry_log.EntryLog`), and the matrix is laid out from those. Entries collect
+in memory up to `SORT_CHUNK_ENTRIES`, the budget the column sort already has,
+are put in column order and appended to one file as a segment. The matrix is
+then written front to back, a range of columns at a time. The stored bytes do
+not change.
+
+**Why.** D11 named the scatter as the lever: it writes each entry to a random
+position of the memory map. When the matrix does not fit in the page cache,
+the system writes the same pages to disk again and again. Two conversions of
+a 918,855-pixel TSF, whose matrix is about 14 GB, wrote 141 and 169 GB
+during the scatter.
+
+**Measured** on 75,000 pixels of that run (99,069,664 entries, a matrix of
+1.1 GB), with the memory of the process and its page cache limited. The store
+was byte-identical each time, its timestamp aside.
+
+| memory | two reads | disk written | one read | disk written |
+|---|---|---|---|---|
+| no limit | 42 to 47 s | 1.7 to 2.3 GB | 23 s | 1.7 GB |
+| 3 GB | 122 to 156 s | 81 to 182 GB | 23 s | 2.7 GB |
+| 1.5 GB | 79 to 85 s | 24 to 25 GB | 28 s | 2.9 GB |
+
+The whole run of 918,855 pixels (1,169,337,792 entries, a matrix of 13 GiB),
+with 30 GB of memory: two conversions with two reads, one with one.
+
+| | two reads | one read |
+|---|---|---|
+| conversion | 644 and 705 s | 322 s |
+| first read | 195 and 195 s | 235 s |
+| second read, or laying the matrix out | 382 and 434 s | 25 s |
+| peak memory | 17.5 GB | 16.9 GB |
+| peak scratch | 14 GB, by its size | 28 GB |
+
+The one read takes longer than the first of two because it also orders the
+entries and takes the row statistics. The conversion wrote 35 GB to the disk.
+
+**When the source is still read twice.**
+
+- A read that also feeds the sibling tables or the mobility heatmap (D5).
+  Those sinks need the frames again.
+- No room to keep the entries, on the drive or in memory. The log is dropped,
+  an `INFO` line says so, and the conversion goes on as before. The log is
+  never a reason to refuse a source.
+
+**What replaced the agreement check.** Two reads notice a source that changes
+between them, because a pixel's totals differ. One read has nothing to compare.
+The size and modification time of the source's files are taken before the read
+and compared during it and at its end. A changed or missing file is refused;
+a new one is not, since a vendor library may put its own beside the data. For a
+single file, the files that share its stem count too (`.imzML` and `.ibd`). The
+agreement check stays on the two-read route. What one read cannot notice is a
+reader that would return other values the second time.
+
+**Failing early.** Each time another 16 million entries were read, the source
+is compared and the matrix of the entries so far is held against the free
+space. A conversion that would be refused after the read stops there. The peaks
+a source states only give a warning before the read: resampling merges some and
+a mass range drops some, so their number can be too high.
+
+**Costs.**
+
+- At its peak the scratch takes about twice the matrix, where it took the
+  matrix alone: 12 bytes per entry in the log, and 12 in the matrix.
+- A process that is killed leaves its folders behind, named `.thyra_entries_*`
+  and `.thyra_summed_*`. They are safe to delete.
+- The planes of a multi-plane source share one log and one file. What a plane
+  costs in memory is unchanged, and so is the memory guard.
+
+**Alternatives.**
+
+- "Sort blocks of spectra before the scatter." It writes less at random, but
+  every block still touches most of the matrix, and the source is read twice.
+- "One file per range of columns." Each could be deleted once used, which
+  lowers the peak. The ranges would have to be guessed before the counts are
+  known, for a number of files that has no natural value.
+
+---
+
+## D99. Spectra are binned in blocks
+
+**Status:** Implemented (2027-01-02). Changes the cost of D21's mapping, not
+its result.
+
+**Decision.** With nearest-neighbour resampling, the first read joins spectra
+end to end, up to 65,536 peaks, and bins them together
+(`spectrum_blocks.binned_spectra`). Every spectrum comes out as the one-by-one
+step bins it, in the order the source gave it, and the stored bytes do not
+change.
+
+**Why.** Binning took 38 to 39% of the read of a timsTOF TSF run, more than
+any other part. It is a dozen NumPy calls per spectrum, and on about a
+thousand peaks much of their time is the call itself.
+
+**Measured.** The first read alone, the two ways in turn, on one machine.
+
+| source | spectra | entries each | one by one | blocks |
+|---|---|---|---|---|
+| timsTOF TSF | 75,000 | 1,321 | 17.6 to 18.2 s | 12.3 to 13.4 s |
+| MALDI imzML | 321,998 | 45 | 17.7 to 18.8 s | 3.5 to 3.7 s |
+| DESI imzML | 54,950 | 2,716 | 8.8 to 9.5 s | 6.9 to 7.6 s |
+
+One of eight DESI runs with blocks took 12.3 s, and was not repeated by the
+six that followed. The smaller the spectra, the more a block saves.
+
+The whole TSF run of D98 (918,855 spectra) was converted in 260 s, where the one
+read alone had taken 322 s. Its read took 172 s instead of 235 s. One run each.
+
+**The size of a block.** Binning 20,000 spectra of the TSF run took 1.4 to
+1.6 s one by one. Joined, it took:
+
+| peaks in a block | seconds |
+|---|---|
+| 16,384 | 0.66 to 0.79 |
+| 65,536 | 0.66 to 0.72 |
+| 262,144 | 0.83 to 0.88 |
+| 1,048,576 | 0.98 to 1.08 |
+
+There is one block however many planes a source has, and it holds 1 MB.
+
+**What still goes one by one.**
+
+- A spectrum in which something would be dropped (a peak outside the range, an
+  intensity that is not a measurement), whose m/z values are not ascending or
+  not 64-bit, or that is larger than a block. That keeps the rules for
+  dropping, and their warnings, in one place.
+- A source whose spectra share one m/z array. Its bins are worked out once
+  already. This is known after six spectra, which also go one by one.
+- TIC-preserving resampling, no resampling, a read that also feeds the sibling
+  tables or the mobility heatmap, and the second read when there is one (D98).
+
+**Alternatives.**
+
+- "Bin the spectra on several threads." One at a time it is slower: 3.6 to
+  4.4 s on four threads for the 20,000 above, as each call is too short. In
+  blocks four threads took 0.35 s. Not done: the joining gives most of the
+  gain, and threads need the order kept and the waiting blocks limited.

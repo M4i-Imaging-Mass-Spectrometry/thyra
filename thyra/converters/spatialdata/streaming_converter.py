@@ -1,6 +1,6 @@
 # thyra/converters/spatialdata/streaming_converter.py
 
-"""The two-pass loop of the SpatialData converter: every table built out of core.
+"""The read loop of the SpatialData converter: every table built out of core.
 
 What this module owns (design decision D24): the table units, one per z
 plane or one for the volume (``_TableUnit``, ``_plan_tables``,
@@ -14,11 +14,15 @@ it its ``obs``, its per-spectrum statistics (``tic``, ``sum_sq``, ``nnz``,
 its shapes and its TIC image (``_finalize_table``, ``_table_obs``,
 ``_tic_image``).
 
-- Pass 1 resamples every spectrum onto the common mass axis, counts the
-  entries each m/z column will hold and records which grid positions
-  carry a spectrum; pass 2 resamples again -- the strategy is
-  deterministic -- and scatters straight into memory-mapped CSC arrays
+- Pass 1 resamples every spectrum onto the common mass axis, in blocks
+  where it can (``spectrum_blocks.binned_spectra``, D99), counts the
+  entries each m/z column will hold, records which grid positions carry a
+  spectrum and sets the entries aside (``entry_log.EntryLog``, D98). The
+  matrix is laid out from those, in memory-mapped CSC arrays
   (``csc_assembly.CscAssembly``, shared with the sibling tables).
+- Pass 2 is for a conversion that feeds sibling tables, or has no room to
+  keep the entries: it resamples every spectrum again -- the strategy is
+  deterministic -- and scatters it into those arrays.
 - Each table is an AnnData over those memmaps and is written by
   spatialdata's own writer, so the matrix is never a scipy object in RAM
   and the on-disk layout is anndata's.
@@ -63,7 +67,16 @@ from ...metadata.schema import (
 )
 from .acquisition_frame import element_transformations
 from .base_spatialdata_converter import BaseSpatialDataConverter
-from .csc_assembly import CscAssembly, index_dtype
+from .csc_assembly import (
+    CscAssembly,
+    disk_refusal,
+    free_disk_bytes,
+    index_dtype,
+    matrix_file_bytes,
+)
+from .entry_log import EntryLog
+from .source_state import SourceState, refuse_a_changed_source, source_state
+from .spectrum_blocks import binned_spectra
 from .spectrum_statistics import RowStatistics, statistics_block
 
 logger = logging.getLogger(__name__)
@@ -201,6 +214,8 @@ class _TableUnit:
         self.n_cols = int(n_cols)
         #: The per-row statistics, created once the row count is known.
         self.statistics: Optional[RowStatistics] = None
+        #: Where pass 1 sets its entries aside, when one read is enough.
+        self.entries: Optional[EntryLog] = None
 
     def count(
         self,
@@ -215,6 +230,8 @@ class _TableUnit:
         unit records one.
         """
         self.assembly.count(grid, mz_indices)
+        if self.entries is not None:
+            self.entries.add(self.key, grid, mz_indices, values)
         if self.occupancy[grid]:
             # A pixel the source measured twice. One position is one row,
             # so the two spectra are summed into it -- what the COO route
@@ -393,8 +410,8 @@ def _disagreement(
     return (
         f"{key}: the two passes over the source disagree at pixel "
         f"(x={x}, y={y}, z={z}). The pre-scan totalled {expected:.6g} for it "
-        f"and the second pass totalled {observed:.6g}. Every conversion reads "
-        "the source twice and the second read has to reproduce the first "
+        f"and the second pass totalled {observed:.6g}. This conversion "
+        "read the source twice and the second read has to reproduce the first "
         "exactly; a reader whose iteration is not repeatable would otherwise "
         "write a store whose TIC image and average spectrum describe "
         "different data from its matrix."
@@ -480,6 +497,10 @@ class StreamingSpatialDataConverter(BaseSpatialDataConverter):
         super().__init__(*args, **kwargs)
         #: Each plane's table, once the pre-scan has met the plane.
         self._units_by_plane: Dict[int, _TableUnit] = {}
+        #: The entries of the one read, while a conversion needs no second.
+        self._entries: Optional[EntryLog] = None
+        #: The source's files as they were before that read.
+        self._source_before: SourceState = {}
 
         if use_csc is False:
             raise ConversionRefused(
@@ -751,6 +772,7 @@ class StreamingSpatialDataConverter(BaseSpatialDataConverter):
             if not create:
                 return None, -1
             unit = self._plane_unit(z)
+            unit.entries = self._entries
             by_plane[z] = unit
             units.append(unit)
         return unit, y * n_x + x
@@ -817,18 +839,26 @@ class StreamingSpatialDataConverter(BaseSpatialDataConverter):
             yield frame.coords, order, spectrum[0], spectrum[1], frame
 
     def _process_spectra(self, state: ConversionState) -> None:
-        """Run both passes: count, size the arrays, scatter.
+        """Read the source: count, size the arrays, put the entries in place.
 
-        Overrides the base's single pass. The pre-scan is light -- the
-        same resampling as the main pass, no disk I/O -- and the 2x CPU
-        it costs is far less than the disk I/O of caching every spectrum
-        between the passes, which is what it replaced.
+        One read is enough when only the summed table is built: pass 1 sets
+        its entries aside (:class:`EntryLog`) and the matrix is laid out from
+        them. The sibling sinks need the frames again once they are sized,
+        so with ``passes`` the source is read twice, as it is when there is
+        no room to keep the entries (D98).
         """
         units: List[_TableUnit] = state.units
         passes = state.passes
 
-        logger.info("Step 1/3: Pre-scan (counting entries per column)...")
+        logger.info("Step 1/3: Reading the source (counting entries per column)...")
+        if passes is None:
+            self._warn_of_a_small_drive()
+            self._source_before = source_state(getattr(self.reader, "data_path", None))
+            self._set_entries_aside(units)
         self._count_pass(state)
+        if self._entries is not None:
+            self._entries.finish()
+            refuse_a_changed_source(self._source_before)
         # The pre-scan adds plane tables in the order it meets the planes;
         # the store lists them by plane.
         units.sort(key=lambda unit: -1 if unit.plane is None else unit.plane)
@@ -862,6 +892,7 @@ class StreamingSpatialDataConverter(BaseSpatialDataConverter):
                 len(units),
                 len(set((self._region_map or {}).values())),
             )
+        self._make_room_for_the_matrices(units)
         self.siblings.refuse_a_full_disk((unit.assembly for unit in units), passes)
         self._finish_region_averages(state)
 
@@ -879,11 +910,112 @@ class StreamingSpatialDataConverter(BaseSpatialDataConverter):
                 # table fed from these passes, not just the summed one.
                 passes.merge_duplicate_rows()
 
+        if self._lay_out(units):
+            return
         logger.info("Step 3/3: Processing spectra and scattering to CSC...")
         self._scatter_pass(state)
         if passes is not None:
             passes.finish_scattering()
             self.siblings.take_fused_results(passes)
+
+    def _set_entries_aside(self, units: List[_TableUnit]) -> None:
+        """Have pass 1 keep what it reads, so that no second pass is needed."""
+        n_x, n_y, n_z = self._grid_dimensions()
+        if self._common_mass_axis is None:
+            raise ValueError("Common mass axis is not initialized")
+        entries = EntryLog(
+            len(self._common_mass_axis),
+            n_x * n_y * (n_z if self.handle_3d else 1),
+            lambda: self.siblings.register_scratch("entries", entries),
+            watch=lambda: self._refuse_what_cannot_succeed(units),
+        )
+        self._entries = entries
+        for unit in units:
+            unit.entries = entries
+
+    def _warn_of_a_small_drive(self) -> None:
+        """Say before the read when the drive may not hold the matrix.
+
+        Only a warning: the peaks a source states are not the entries a
+        matrix gets. Resampling merges some and a mass range drops some.
+        """
+        n_peaks = self.reader.get_essential_metadata().total_peaks
+        folder = self.siblings.store_path().parent
+        free = free_disk_bytes(folder)
+        if free is None or not n_peaks:
+            return
+        needed = matrix_file_bytes(n_peaks, 0)
+        if needed > free:
+            logger.warning(
+                "The source states %s peaks. If all are kept, the matrix needs "
+                "%.2f GB in %s, and that drive has %.2f GB free. The conversion "
+                "stops during the read if it does not fit.",
+                f"{n_peaks:,}",
+                needed / 1024**3,
+                folder,
+                free / 1024**3,
+            )
+
+    def _refuse_what_cannot_succeed(self, units: List[_TableUnit]) -> None:
+        """During the one read: stop as soon as its end would be a refusal.
+
+        Raises:
+            ConversionRefused: When a file of the source changed, or the
+                entries counted so far already need more than the drive has.
+        """
+        refuse_a_changed_source(self._source_before)
+        folder = self.siblings.store_path().parent
+        free = free_disk_bytes(folder)
+        if free is None or self._entries is None:
+            return
+        # The entries set aside go first when the drive runs short.
+        refusal = disk_refusal(
+            sum(matrix_file_bytes(unit.assembly.n_nonzeros, 0) for unit in units),
+            folder,
+            free_bytes=free + self._entries.bytes_on_disk,
+            warn=False,
+            what="the matrix files of the spectra read so far",
+        )
+        if refusal is not None:
+            raise ConversionRefused(refusal)
+
+    def _make_room_for_the_matrices(self, units: List[_TableUnit]) -> None:
+        """Drop the entries set aside when the drive cannot hold both."""
+        if self._entries is None or not self._entries.bytes_on_disk:
+            return
+        needed = sum(
+            matrix_file_bytes(unit.assembly.n_nonzeros, unit.n_rows) for unit in units
+        )
+        free = free_disk_bytes(self.siblings.store_path().parent)
+        if free is not None and needed > free:
+            logger.info(
+                "The drive cannot hold the matrix beside the spectra of the "
+                "first read; the source will be read a second time instead"
+            )
+            self._entries.drop()
+
+    def _lay_out(self, units: List[_TableUnit]) -> bool:
+        """Build every matrix from the entries of the one read.
+
+        Returns:
+            False when a second read of the source has to do it.
+        """
+        entries = self._entries
+        if entries is None or not entries.usable:
+            return False
+        logger.info("Step 3/3: Laying out the matrix from the spectra read...")
+        for unit in units:
+            if unit.row_of_grid is None or unit.statistics is None:
+                raise RuntimeError(f"{unit.key}: the row layout is not decided yet")
+            if not unit.n_rows:
+                continue
+            entries.fill_statistics(
+                unit.key, unit.statistics, unit.row_of_grid, unit.repeats
+            )
+            if not entries.fill(unit.key, unit.assembly, unit.row_of_grid):
+                return False
+        entries.release()
+        return True
 
     def _kept_in_plane_xy(
         self, unit: _TableUnit
@@ -1101,12 +1233,13 @@ class StreamingSpatialDataConverter(BaseSpatialDataConverter):
             desc="Pre-scan" if passes is None else "Pre-scan + sibling tables",
             unit="spectrum",
         ) as pbar:
-            for coords, order, mzs, intensities, frame in self._iter_pass_spectra(
-                passes, "count"
+            for coords, order, n_peaks, frame, (mz_indices, values) in binned_spectra(
+                self._iter_pass_spectra(passes, "count"),
+                self._process_spectrum,
+                self._resampler if self._resampling_config else None,
             ):
                 x, y, z = coords
-                n_input_peaks += int(np.size(mzs))
-                mz_indices, values = self._process_spectrum(mzs, intensities)
+                n_input_peaks += n_peaks
                 nnz = int(mz_indices.size)
                 unit, grid = self._locate(units, x, y, z, create=nnz > 0)
                 if nnz == 0:

@@ -30,6 +30,7 @@ from pathlib import Path
 import pytest
 
 from tests.fixtures.mock_msi_generator import MockMSIConfig, MockMSIReader
+from thyra.converters.spatialdata import csc_assembly
 from thyra.converters.spatialdata.streaming_converter import (
     StreamingSpatialDataConverter,
 )
@@ -205,8 +206,34 @@ class TestAnInterrupt:
 
         assert closed == [True]
 
-    def test_an_interrupt_during_the_passes_is_the_same(self, tmp_path):
+    def test_an_interrupt_during_the_one_read_is_the_same(self, tmp_path, monkeypatch):
+        """With spectra already set aside in a file (D98)."""
+        monkeypatch.setattr(csc_assembly, "SORT_CHUNK_ENTRIES", 5)
+        seen = []
+
+        class _InterruptingReader(MockMSIReader):
+            def iter_spectra(self):
+                for n, spectrum in enumerate(super().iter_spectra()):
+                    if n == 4:
+                        seen.extend(_scratch(tmp_path))
+                        raise KeyboardInterrupt
+                    yield spectrum
+
+        converter = _converter(_InterruptingReader(_config()), tmp_path / "o.zarr")
+        assert converter.convert() is False
+        assert seen
+
+        del converter
+        gc.collect()
+        assert _scratch(tmp_path) == []
+
+    def test_an_interrupt_during_the_passes_is_the_same(self, tmp_path, monkeypatch):
         """Not only the write: the scatter is where a long run spends its time."""
+        monkeypatch.setattr(
+            StreamingSpatialDataConverter,
+            "_set_entries_aside",
+            lambda self, units: None,
+        )
 
         class _InterruptingReader(MockMSIReader):
             def iter_spectra(self):

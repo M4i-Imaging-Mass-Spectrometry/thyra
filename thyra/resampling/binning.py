@@ -12,7 +12,7 @@ used to reach it with a function-local import for exactly that reason.
 """
 
 import logging
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 from numpy.typing import NDArray
@@ -447,6 +447,46 @@ def nn_accumulate(
     nonzero_indices = np.where(nonzero_mask)[0].astype(np.int_)
     nonzero_values = accumulated[nonzero_mask]
     return nonzero_indices, nonzero_values.astype(np.float64)
+
+
+def nn_accumulate_block(
+    idx: NDArray[np.int_],
+    intensities: NDArray[np.float64],
+    ends: NDArray[np.int64],
+    plain: NDArray[np.bool_],
+) -> List[Optional[Tuple[NDArray[np.int_], NDArray[np.float64]]]]:
+    """:func:`nn_accumulate` for several spectra joined end to end.
+
+    The same runs of equal bins, which also end where a spectrum ends, and
+    the same ``np.add.reduceat`` over them, so the sums are bit-identical.
+
+    Args:
+        idx: The bin of every peak.
+        intensities: The intensity of every peak.
+        ends: Where each spectrum ends. None of them is empty.
+        plain: False for a peak the caller wants its spectrum left out for.
+
+    Returns:
+        ``(bins, sums)`` of each spectrum, or ``None`` for one that was left
+        out or whose bins are not ascending.
+    """
+    starts = np.concatenate(([0], ends[:-1]))
+    step = np.diff(idx, prepend=idx[0])
+    step[starts] = 1
+    runs = np.flatnonzero(step)
+    sums = np.add.reduceat(intensities, runs)
+    keep = sums != 0
+    bins = idx[runs][keep].astype(np.int_, copy=False)
+    sums = sums[keep]
+    # How many kept runs there are up to the end of each spectrum.
+    kept = np.concatenate(([0], np.cumsum(keep)))[np.searchsorted(runs, ends)]
+    usable = np.logical_and.reduceat(plain & (step >= 0), starts)
+    out: List[Optional[Tuple[NDArray[np.int_], NDArray[np.float64]]]] = []
+    first = 0
+    for last, ok in zip(kept.tolist(), usable.tolist()):
+        out.append((bins[first:last], sums[first:last]) if ok else None)
+        first = last
+    return out
 
 
 class SharedAxisNNCache:
