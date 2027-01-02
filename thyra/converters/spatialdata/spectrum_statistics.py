@@ -151,6 +151,15 @@ class RowStatistics:
         self.max_intensity[row] = top if (top > 0.0 or k >= self.n_bins) else 0.0
         self.median_all[row] = median_over_all_bins(values, self.n_bins)
 
+    def take(
+        self, rows: NDArray[np.int64], other: "RowStatistics", which: NDArray[np.int64]
+    ) -> None:
+        """Copy the rows ``which`` of ``other`` to ``rows`` of this one."""
+        self.sum_sq[rows] = other.sum_sq[which]
+        self.nnz[rows] = other.nnz[which]
+        self.max_intensity[rows] = other.max_intensity[which]
+        self.median_all[rows] = other.median_all[which]
+
     def recompute_rows(
         self, matrix: Any, rows: NDArray[np.int64], chunk_entries: Optional[int] = None
     ) -> None:
